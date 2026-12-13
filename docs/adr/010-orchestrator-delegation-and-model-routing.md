@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-12
 decision-makers:
   - exonomyapp / exosystemsnet
@@ -69,6 +69,10 @@ Chosen option: **Option 2 (Strict Orchestrator Separation + Expanded 10-Category
 * Good, because treating OpenCode and NVIDIA NIM equally under empirical telemetry stops fast healthy models from being sidelined by static provider ordering.
 * Good, because organic latency measurement yields uncorrupted telemetry—revealing whether a model like `opencode/hy4-flash-free` simply thinks longer (`40s+`) or actually stalls upstream.
 * Bad, because long-running organic reasoning calls hold worker slots longer until the upstream provider settles, requiring asynchronous dispatch tracking and concurrency limits per worker queue.
+
+### Approval Notes
+
+* **Approved (2026-12-12):** Owner approved ADR-010 immediately and requested a companion proposal expanding browser automation and multimedia task delegation (`010-001`).
 
 ### Confirmation
 
