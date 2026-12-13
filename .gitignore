@@ -12,3 +12,5 @@ target/
 dist/
 .local/
 .aistudio/
+__pycache__/
+*.pyc
