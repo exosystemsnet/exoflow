@@ -6,15 +6,22 @@ import https from 'node:https';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
+import {
+  claimFirstRunPasscode,
+  extractBearerToken,
+  getAuthStatus,
+  revokeSessionToken,
+  unlockWithPasscode,
+  verifySessionToken,
+} from './lib/auth.js';
+import { createDbosClient } from './lib/dbosClient.js';
+
 const execFileAsync = promisify(execFile);
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 const ROOT_DIR = process.cwd();
-
-const TITLE = 'ExoFlow';
-const DESCRIPTION =
-  'Software Development Factory tracking simultaneous workflows while orchestrating the simultaneous work of droid workers.';
+const WORKBENCH_PUBLIC_DIR = path.resolve(ROOT_DIR, 'public', 'workbench');
 
 const OPENCODE_VERSION = 'v2.5.1';
 const OPENCODE_TARBALL_URL = `https://github.com/anomalyco/opencode/releases/download/${OPENCODE_VERSION}/opencode-linux-x64.tar.gz`;
@@ -54,6 +61,58 @@ const PREFERRED_NVIDIA_ORDER = [
 const NON_CHAT_NVIDIA_RE =
   /embed|nvclip|safety-guard|content-safety|topic-control|synthetic-video-detector|gliner2-pii|riva-translate|cosmos-reason/i;
 
+// Known multimodal capabilities for NVIDIA NIM endpoints alongside live models.dev entries
+const NVIDIA_MODALITY_OVERRIDES = {
+  'nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning': {
+    input: ['text', 'image', 'video', 'audio'],
+    output: ['text'],
+    attachment: true,
+    toolCall: true,
+  },
+  'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b': {
+    input: ['text', 'image', 'video'],
+    output: ['text'],
+    attachment: true,
+    toolCall: true,
+  },
+  'nvidia/moonshotai/kimi-k3.1-pro': {
+    input: ['text', 'image', 'video'],
+    output: ['text'],
+    attachment: true,
+    toolCall: true,
+  },
+  'nvidia/mistralai/mistral-large-4-1t-a52b': {
+    input: ['text', 'image'],
+    output: ['text'],
+    attachment: true,
+    toolCall: true,
+  },
+  'nvidia/minimaxai/minimax-m3.1-flash': {
+    input: ['text', 'image', 'video'],
+    output: ['text'],
+    attachment: true,
+    toolCall: true,
+  },
+  'nvidia/z-ai/glm-5.3-flash': {
+    input: ['text', 'image'],
+    output: ['text'],
+    attachment: true,
+    toolCall: true,
+  },
+  'nvidia/stepfun-ai/step-5-preview': {
+    input: ['text', 'image'],
+    output: ['text'],
+    attachment: true,
+    toolCall: true,
+  },
+  'nvidia/google/gemma-3-12b-it': { input: ['text', 'image'], output: ['text'], attachment: true, toolCall: true },
+  'nvidia/google/gemma-3-4b-it': { input: ['text', 'image'], output: ['text'], attachment: true, toolCall: false },
+  'nvidia/openai/whisper-large-v3': { input: ['audio'], output: ['text'], attachment: true, toolCall: false },
+  'nvidia/nvidia/magpie-tts-zeroshot': { input: ['text'], output: ['audio'], attachment: false, toolCall: false },
+  'nvidia/qwen/qwen-image-edit': { input: ['text', 'image'], output: ['image'], attachment: true, toolCall: false },
+  'nvidia/black-forest-labs/flux_2-klein-4b': { input: ['text'], output: ['image'], attachment: false, toolCall: false },
+};
+
 const GIT_DIR = '/tmp/exoflow-git';
 const GITHUB_REPO_URL = 'https://github.com/exosystemsnet/exoflow.git';
 const GIT_AUTHOR_NAME = 'exosystemsnet';
@@ -69,6 +128,35 @@ const PROXY_ENABLED = process.env.EXOFLOW_PROXY_ENABLED === '1';
 let openCodeInstallPromise = null;
 let catalogCache = null;
 let catalogRefreshPromise = null;
+let dbosReady = false;
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+};
+
+const dbosClient = createDbosClient({
+  rootDir: ROOT_DIR,
+  onApprovedTrigger: async (wf) => {
+    if (!wf || !wf.clause_id) return;
+    await dbosClient.recordEventSafe({
+      event_type: 'workflow-trigger',
+      author_email: 'orchestrator',
+      title: `DBOS scoped trigger activated for ${wf.clause_id}`,
+      summary: wf.summary || `Clause ${wf.clause_id} approved with ${(wf.bound_targets || []).length} bound targets.`,
+      adr_id: wf.adr_id,
+      dbos_workflow_id: wf.workflowId || '',
+      metadata: {
+        clause_id: wf.clause_id,
+        bound_targets: wf.bound_targets || [],
+        required_modalities: wf.required_modalities || [],
+      },
+    });
+  },
+});
 
 function ensureTelemetryDir() {
   fs.mkdirSync(TELEMETRY_DIR, { recursive: true, mode: 0o700 });
@@ -261,7 +349,7 @@ function computeModelStats(runs) {
   }));
 }
 
-function interleaveEqualPeers(listA, listB) {
+function interleaveProviderCatalogs(listA, listB) {
   const out = [];
   const maxLen = Math.max(listA.length, listB.length);
   for (let i = 0; i < maxLen; i += 1) {
@@ -271,7 +359,7 @@ function interleaveEqualPeers(listA, listB) {
   return out;
 }
 
-function rankEqualPeersWithTelemetry(models, stats) {
+function rankModelsByTelemetry(models, stats) {
   const statMap = new Map(stats.map((s) => [s.model, s]));
   return models
     .map((model, idx) => {
@@ -341,8 +429,24 @@ function isAuthorizedInternal(req) {
   return constantTimeMatch(provided, INTERNAL_TOKEN);
 }
 
-function sendJson(res, status, data) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+function isSameOriginMutation(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const oHost = new URL(origin).host;
+    const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    return Boolean(expectedHost && oHost === expectedHost);
+  } catch {
+    return false;
+  }
+}
+
+function sendJson(res, status, data, extraHeaders = {}) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...extraHeaders,
+  });
   res.end(JSON.stringify(data));
 }
 
@@ -436,17 +540,18 @@ function writeTempOpenCodeConfig(cfg) {
   return cfgPath;
 }
 
-async function fetchModelsDevFreeRegistry() {
+async function fetchModelsDevRegistry() {
   try {
     const resp = await fetch('https://models.dev/api.json', {
       headers: { 'User-Agent': 'ExoFlow-Bridge/1.0' },
       signal: AbortSignal.timeout(8_000),
     });
-    if (!resp.ok) return {};
+    if (!resp.ok) return { opencodeFree: {}, nvidiaMeta: {} };
     const payload = await resp.json();
-    const raw = payload?.opencode?.models || {};
-    const freeMap = {};
-    for (const [shortId, meta] of Object.entries(raw)) {
+
+    const rawOc = payload?.opencode?.models || {};
+    const opencodeFree = {};
+    for (const [shortId, meta] of Object.entries(rawOc)) {
       if (
         meta &&
         meta.status !== 'deprecated' &&
@@ -454,19 +559,45 @@ async function fetchModelsDevFreeRegistry() {
         meta.cost.input === 0 &&
         meta.cost.output === 0
       ) {
-        freeMap[`opencode/${shortId}`] = {
+        opencodeFree[`opencode/${shortId}`] = {
           name: meta.name || shortId,
           status: meta.status || 'active',
           contextLimit: meta.limit?.context || null,
           outputLimit: meta.limit?.output || null,
           reasoning: Boolean(meta.reasoning),
           toolCall: Boolean(meta.tool_call),
+          attachment: Boolean(meta.attachment),
+          structuredOutput: Boolean(meta.structured_output),
+          modalities: {
+            input: Array.isArray(meta.modalities?.input) ? meta.modalities.input : ['text'],
+            output: Array.isArray(meta.modalities?.output) ? meta.modalities.output : ['text'],
+          },
         };
       }
     }
-    return freeMap;
+
+    const rawNv = payload?.nvidia?.models || {};
+    const nvidiaMeta = {};
+    for (const [shortId, meta] of Object.entries(rawNv)) {
+      if (!meta || meta.status === 'deprecated') continue;
+      nvidiaMeta[`nvidia/${shortId}`] = {
+        name: meta.name || shortId,
+        contextLimit: meta.limit?.context || null,
+        outputLimit: meta.limit?.output || null,
+        reasoning: Boolean(meta.reasoning),
+        toolCall: Boolean(meta.tool_call),
+        attachment: Boolean(meta.attachment),
+        structuredOutput: Boolean(meta.structured_output),
+        modalities: {
+          input: Array.isArray(meta.modalities?.input) ? meta.modalities.input : ['text'],
+          output: Array.isArray(meta.modalities?.output) ? meta.modalities.output : ['text'],
+        },
+      };
+    }
+
+    return { opencodeFree, nvidiaMeta };
   } catch {
-    return {};
+    return { opencodeFree: {}, nvidiaMeta: {} };
   }
 }
 
@@ -562,11 +693,11 @@ async function listOpenCodeModels({ force = false } = {}) {
     const bin = await ensureOpenCodeInstalled();
     const opencodeKeys = collectKeyPool('OPENCODE_API_KEY');
     const nvidiaKeys = collectKeyPool('NVIDIA_API_KEY');
-    const freeRegistry = await fetchModelsDevFreeRegistry();
+    const { opencodeFree, nvidiaMeta } = await fetchModelsDevRegistry();
 
     const opencodeProbes = await Promise.all(
       (opencodeKeys.length ? opencodeKeys : [{ slot: 'opencode_anon', envName: 'NONE', key: '', fingerprint: 'none' }]).map(
-        (k) => probeOpenCodeCatalogForKey(bin, k, freeRegistry)
+        (k) => probeOpenCodeCatalogForKey(bin, k, opencodeFree)
       )
     );
     const nvidiaProbes = await Promise.all(nvidiaKeys.map((k) => probeNvidiaCatalogForKey(k)));
@@ -576,7 +707,7 @@ async function listOpenCodeModels({ force = false } = {}) {
         new Set(
           opencodeProbes.flatMap((p) => p.freeModels).length
             ? opencodeProbes.flatMap((p) => p.freeModels)
-            : Object.keys(freeRegistry)
+            : Object.keys(opencodeFree)
         )
       ),
       PREFERRED_OPENCODE_ORDER
@@ -585,6 +716,25 @@ async function listOpenCodeModels({ force = false } = {}) {
       Array.from(new Set(nvidiaProbes.flatMap((p) => p.chatModels))),
       PREFERRED_NVIDIA_ORDER
     );
+
+    const nvidiaModelMetadata = {};
+    for (const id of unionNvidia) {
+      const devEntry = nvidiaMeta[id] || {};
+      const ov = NVIDIA_MODALITY_OVERRIDES[id] || {};
+      nvidiaModelMetadata[id] = {
+        name: devEntry.name || id.replace(/^nvidia\//, ''),
+        contextLimit: devEntry.contextLimit || null,
+        outputLimit: devEntry.outputLimit || null,
+        reasoning: Boolean(devEntry.reasoning),
+        toolCall: typeof ov.toolCall === 'boolean' ? ov.toolCall : Boolean(devEntry.toolCall ?? true),
+        attachment: typeof ov.attachment === 'boolean' ? ov.attachment : Boolean(ov.input || devEntry.attachment),
+        structuredOutput: Boolean(devEntry.structuredOutput),
+        modalities: {
+          input: ov.input || devEntry.modalities?.input || ['text'],
+          output: ov.output || devEntry.modalities?.output || ['text'],
+        },
+      };
+    }
 
     const payload = {
       ok: true,
@@ -595,8 +745,9 @@ async function listOpenCodeModels({ force = false } = {}) {
       opencodeKeySlots: opencodeProbes,
       nvidiaKeySlots: nvidiaProbes,
       freeOpenCodeModels: unionOpenCode,
-      freeOpenCodeMetadata: freeRegistry,
+      freeOpenCodeMetadata: opencodeFree,
       liveNvidiaChatModels: unionNvidia,
+      nvidiaModelMetadata,
     };
 
     ensureTelemetryDir();
@@ -610,10 +761,53 @@ async function listOpenCodeModels({ force = false } = {}) {
   return catalogRefreshPromise;
 }
 
-function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, freeShortWhitelist, timeoutMs }) {
+function resolveAttachmentFiles(rawFiles) {
+  if (!Array.isArray(rawFiles)) return [];
+  const allowedTmp = '/tmp';
+  const resolved = [];
+  for (const item of rawFiles) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    const candidate = path.resolve(ROOT_DIR, item.trim());
+    const inRoot = candidate.startsWith(ROOT_DIR + path.sep);
+    const inTmp = candidate.startsWith(allowedTmp + path.sep);
+    if (!inRoot && !inTmp) {
+      throw new Error(`Attachment path outside allowed workspace/tmp: ${item}`);
+    }
+    if (!fs.existsSync(candidate)) {
+      throw new Error(`Attachment file not found: ${item}`);
+    }
+    resolved.push(candidate);
+  }
+  return resolved;
+}
+
+function modelMatchesCapabilities(modelId, catalog, requirements) {
+  const { requiredModalities, requireAttachment, requireStructuredOutput } = requirements;
+  const meta = modelId.startsWith('nvidia/')
+    ? catalog.nvidiaModelMetadata?.[modelId]
+    : catalog.freeOpenCodeMetadata?.[modelId];
+  const inputMods = meta?.modalities?.input || ['text'];
+  for (const mod of requiredModalities) {
+    if (!inputMods.includes(mod)) return false;
+  }
+  if (requireAttachment && !meta?.attachment && inputMods.every((m) => m === 'text')) {
+    return false;
+  }
+  if (requireStructuredOutput && !meta?.structuredOutput) {
+    return false;
+  }
+  return true;
+}
+
+function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, freeShortWhitelist, files, timeoutMs }) {
   return new Promise((resolve) => {
     const cfgPath = writeTempOpenCodeConfig(buildOpenCodeConfig({ nvidiaKey, freeShortWhitelist }));
     const args = ['run', '--format', 'json'];
+    if (Array.isArray(files)) {
+      for (const f of files) {
+        args.push('--file', f);
+      }
+    }
     if (model) {
       args.push('--model', model);
     }
@@ -711,6 +905,18 @@ async function dispatchOpenCodeRun(body) {
   }
   const cwd = typeof body.cwd === 'string' && body.cwd.startsWith(ROOT_DIR) ? body.cwd : ROOT_DIR;
   const timeoutMs = Number(body.timeoutMs) > 0 ? Number(body.timeoutMs) : null;
+  const attachedFiles = resolveAttachmentFiles(body.files);
+
+  const requiredModalities = new Set(
+    Array.isArray(body.modalities) ? body.modalities.map((m) => String(m).toLowerCase().trim()).filter(Boolean) : []
+  );
+  for (const f of attachedFiles) {
+    const ext = path.extname(f).toLowerCase();
+    if (['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) requiredModalities.add('image');
+    else if (['.mp4', '.mov', '.webm', '.mkv'].includes(ext)) requiredModalities.add('video');
+    else if (['.mp3', '.wav', '.ogg', '.m4a', '.flac'].includes(ext)) requiredModalities.add('audio');
+    else if (ext === '.pdf') requiredModalities.add('pdf');
+  }
 
   const bin = await ensureOpenCodeInstalled();
   const opencodeKeys = collectKeyPool('OPENCODE_API_KEY');
@@ -721,8 +927,8 @@ async function dispatchOpenCodeRun(body) {
   );
 
   const telemetryStats = computeModelStats(readAllTelemetryRuns());
-  const equalBaseline = rankEqualPeersWithTelemetry(
-    interleaveEqualPeers(catalog.freeOpenCodeModels, catalog.liveNvidiaChatModels),
+  const rankedModels = rankModelsByTelemetry(
+    interleaveProviderCatalogs(catalog.freeOpenCodeModels, catalog.liveNvidiaChatModels),
     telemetryStats
   );
 
@@ -731,14 +937,31 @@ async function dispatchOpenCodeRun(body) {
     orderedModels = body.models;
   } else if (typeof body.model === 'string' && body.model.trim()) {
     const requested = body.model.trim();
-    orderedModels = [requested, ...equalBaseline.filter((m) => m !== requested)];
+    orderedModels = [requested, ...rankedModels.filter((m) => m !== requested)];
   } else if (Array.isArray(body.providers) && body.providers.length > 0) {
     const allowedProviders = new Set(body.providers);
-    orderedModels = equalBaseline.filter((m) =>
+    orderedModels = rankedModels.filter((m) =>
       m.startsWith('nvidia/') ? allowedProviders.has('nvidia') : allowedProviders.has('opencode')
     );
   } else {
-    orderedModels = equalBaseline;
+    orderedModels = rankedModels;
+  }
+
+  const capReqs = {
+    requiredModalities: Array.from(requiredModalities),
+    requireAttachment: Boolean(body.requireAttachment) || attachedFiles.length > 0,
+    requireStructuredOutput: Boolean(body.structuredOutput),
+  };
+  if (capReqs.requiredModalities.length > 0 || capReqs.requireStructuredOutput) {
+    orderedModels = orderedModels.filter((m) => modelMatchesCapabilities(m, catalog, capReqs));
+  }
+
+  if (orderedModels.length === 0) {
+    return {
+      ok: false,
+      error: `No configured peer model supports requested capabilities (${capReqs.requiredModalities.join(', ') || 'standard'})`,
+      attempts: [],
+    };
   }
 
   const candidatePairs = [];
@@ -792,6 +1015,7 @@ async function dispatchOpenCodeRun(body) {
       opencodeKey: pair.provider === 'opencode' ? pair.keyInfo.key : '',
       nvidiaKey: pair.provider === 'nvidia' ? pair.keyInfo.key : '',
       freeShortWhitelist,
+      files: attachedFiles,
       timeoutMs,
     });
     const durationMs = Date.now() - t0;
@@ -811,6 +1035,21 @@ async function dispatchOpenCodeRun(body) {
     recordTelemetryEvent(attemptRecord);
 
     if (result.ok) {
+      dbosClient.recordEventSafe({
+        event_type: 'opencode-run',
+        author_email: pair.keyInfo.slot,
+        title: `Model run completed via ${pair.model}`,
+        summary: `Duration ${durationMs}ms across ${attempts.length} attempt(s). Prompt: ${prompt.slice(0, 140)}`,
+        files_changed: attachedFiles.map((f) => (f.startsWith(ROOT_DIR) ? path.relative(ROOT_DIR, f) : f)),
+        metadata: {
+          provider: pair.provider,
+          model: pair.model,
+          keySlot: pair.keyInfo.slot,
+          durationMs,
+          modalities: capReqs.requiredModalities,
+        },
+      });
+
       return {
         ok: true,
         provider: pair.provider,
@@ -824,6 +1063,14 @@ async function dispatchOpenCodeRun(body) {
       };
     }
   }
+
+  dbosClient.recordEventSafe({
+    event_type: 'opencode-run',
+    author_email: 'orchestrator',
+    title: 'Model dispatch failed across candidates',
+    summary: `Exhausted ${attempts.length} candidates. Prompt: ${prompt.slice(0, 140)}`,
+    metadata: { attemptsCount: attempts.length, modalities: capReqs.requiredModalities },
+  });
 
   return {
     ok: false,
@@ -869,9 +1116,9 @@ async function syncRepoToGitHub(body) {
   const message =
     typeof body.message === 'string' && body.message.trim()
       ? body.message.trim()
-      : 'chore: sync ExoFlow workspace docs and bootstrap';
+      : 'chore: sync ExoFlow workspace docs and workbench';
 
-  return withGitAskPass(pat, async (gitEnv) => {
+  const result = await withGitAskPass(pat, async (gitEnv) => {
     if (!fs.existsSync(path.join(GIT_DIR, 'HEAD'))) {
       fs.rmSync(GIT_DIR, { recursive: true, force: true });
       await execFileAsync('git', ['clone', '--bare', GITHUB_REPO_URL, GIT_DIR], {
@@ -909,7 +1156,7 @@ async function syncRepoToGitHub(body) {
           f.startsWith('public/assets/aistudio/') ||
           f.startsWith('.aistudio/') ||
           f === '.env' ||
-          f.startsWith('.env.')
+          (f.startsWith('.env.') && f !== '.env.example')
       );
     if (forbidden.length > 0) {
       await runGit(['reset', '--mixed', 'refs/heads/main'], gitEnv, ROOT_DIR);
@@ -932,6 +1179,19 @@ async function syncRepoToGitHub(body) {
       files: stagedFiles,
     };
   });
+
+  if (result.pushed) {
+    dbosClient.recordEventSafe({
+      event_type: 'git-push',
+      author_email: body.actor || GIT_AUTHOR_EMAIL,
+      title: `Pushed commit ${result.commit.slice(0, 8)} to exosystemsnet/exoflow`,
+      summary: message,
+      files_changed: result.files.slice(0, 30),
+      metadata: { commit: result.commit, fileCount: result.files.length },
+    });
+  }
+
+  return result;
 }
 
 function proxyToUpstream(req, res) {
@@ -966,64 +1226,182 @@ function proxyToUpstream(req, res) {
   req.pipe(proxyReq);
 }
 
-const readinessHtml = `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>${TITLE}</title>
-    <meta name="description" content="${DESCRIPTION}" />
-    <meta property="og:title" content="${TITLE}" />
-    <meta property="og:description" content="${DESCRIPTION}" />
-    <style>
-      :root {
-        color-scheme: dark;
-        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+async function handleWorkbenchApi(req, res, parsedUrl) {
+  const urlPath = parsedUrl.pathname;
+
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && !isSameOriginMutation(req)) {
+    sendJson(res, 403, { ok: false, error: 'Cross-origin mutation rejected' });
+    return;
+  }
+
+  if (urlPath === '/api/workbench/auth/status' && req.method === 'GET') {
+    const status = await getAuthStatus(dbosClient, extractBearerToken(req));
+    sendJson(res, 200, status);
+    return;
+  }
+  if (urlPath === '/api/workbench/auth/claim' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const result = await claimFirstRunPasscode(dbosClient, body);
+    sendJson(res, result.status || (result.ok ? 201 : 400), result);
+    return;
+  }
+  if (urlPath === '/api/workbench/auth/unlock' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const result = await unlockWithPasscode(dbosClient, body);
+    sendJson(res, result.status || (result.ok ? 200 : 401), result);
+    return;
+  }
+  if (urlPath === '/api/workbench/auth/logout' && req.method === 'POST') {
+    await revokeSessionToken(dbosClient, extractBearerToken(req));
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  const session = await verifySessionToken(dbosClient, extractBearerToken(req));
+  if (!session) {
+    sendJson(res, 401, { ok: false, error: 'Authentication required' });
+    return;
+  }
+
+  if (urlPath === '/api/workbench/adrs' && req.method === 'GET') {
+    const resData = await dbosClient.request('GET', `/adrs${parsedUrl.search}`);
+    sendJson(res, resData.ok ? 200 : resData.status || 500, resData);
+    return;
+  }
+  if (urlPath.startsWith('/api/workbench/adrs/') && req.method === 'GET' && !urlPath.includes('/clause/')) {
+    const adrId = encodeURIComponent(decodeURIComponent(urlPath.slice('/api/workbench/adrs/'.length)));
+    const resData = await dbosClient.request('GET', `/adrs/${adrId}`);
+    sendJson(res, resData.ok ? 200 : resData.status || 404, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/adrs/clause/edit' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const resData = await dbosClient.request('POST', '/adrs/clause/edit', { ...body, actor: session.actor });
+    sendJson(res, resData.ok ? 200 : resData.status || 400, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/adrs/clause/approve' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const resData = await dbosClient.request('POST', '/adrs/clause/approve', { ...body, actor: session.actor });
+    if (resData.ok) {
+      dbosClient.dispatchApprovedClauseWorkflows(resData);
+      if (body.syncGit) {
+        const gitRes = await syncRepoToGitHub({
+          message: `chore(adr): approve clause in ADR-${resData.adr_id}`,
+          actor: session.actor,
+        });
+        resData.git = gitRes;
       }
-      body {
-        margin: 0;
-        min-height: 100vh;
-        display: grid;
-        place-items: center;
-        background: #0b0d12;
-        color: #e5e7eb;
-      }
-      main {
-        max-width: 34rem;
-        padding: 2rem;
-        border: 1px solid #1f2430;
-        border-radius: 0.75rem;
-        background: #11151e;
-      }
-      h1 {
-        margin: 0 0 0.75rem;
-        font-size: 1.5rem;
-        font-weight: 600;
-        letter-spacing: -0.02em;
-      }
-      p {
-        margin: 0;
-        line-height: 1.6;
-        color: #9ca3af;
-      }
-    </style>
-  </head>
-  <body>
-    <main>
-      <h1>ExoFlow</h1>
-      <p>AI Studio container bridge active on port ${PORT}. Orchestration ADRs are in progress prior to deploying exoflow.exosystems.net.</p>
-    </main>
-  </body>
-</html>
-`;
+    }
+    sendJson(res, resData.ok ? 200 : resData.status || 400, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/adrs/doc/save' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const resData = await dbosClient.request('POST', '/adrs/doc/save', { ...body, actor: session.actor });
+    sendJson(res, resData.ok ? 200 : resData.status || 400, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/session/events' && req.method === 'GET') {
+    const resData = await dbosClient.request('GET', `/session/events${parsedUrl.search}`);
+    sendJson(res, resData.ok ? 200 : 500, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/session/events' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const resData = await dbosClient.request('POST', '/session/events', {
+      ...body,
+      author_email: body.author_email || session.actor,
+    });
+    sendJson(res, resData.ok ? 201 : 400, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/session/context' && req.method === 'GET') {
+    const resData = await dbosClient.request('GET', '/session/context');
+    sendJson(res, resData.ok ? 200 : 500, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/session/questions/triage' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const resData = await dbosClient.request('POST', '/session/questions/triage', { ...body, actor: session.actor });
+    sendJson(res, resData.ok ? 200 : 400, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/session/sql' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const resData = await dbosClient.request('POST', '/session/sql', body);
+    sendJson(res, resData.ok ? 200 : 400, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/session/export-md' && req.method === 'POST') {
+    const resData = await dbosClient.request('POST', '/session/export-md', {});
+    sendJson(res, resData.ok ? 200 : 500, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/telemetry' && req.method === 'GET') {
+    const force = parsedUrl.searchParams.get('refresh') === '1';
+    const [catalog, telemetry, workerHealth] = await Promise.all([
+      listOpenCodeModels({ force }),
+      Promise.resolve(readTelemetrySummary()),
+      dbosClient.request('GET', '/healthz').catch((e) => ({ ok: false, error: e.message })),
+    ]);
+    sendJson(res, 200, { ok: true, catalog, telemetry, workerHealth });
+    return;
+  }
+  if (urlPath === '/api/workbench/prefs' && req.method === 'GET') {
+    const resData = await dbosClient.request('GET', `/prefs?actor=${encodeURIComponent(session.actor)}`);
+    sendJson(res, 200, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/prefs' && req.method === 'PATCH') {
+    const body = await readJsonBody(req);
+    const resData = await dbosClient.request('POST', '/prefs', { actor: session.actor, prefs: body.prefs || {} });
+    sendJson(res, 200, resData);
+    return;
+  }
+  if (urlPath === '/api/workbench/git/sync' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const resData = await syncRepoToGitHub({ ...body, actor: session.actor });
+    sendJson(res, 200, resData);
+    return;
+  }
+
+  sendJson(res, 404, { ok: false, error: 'Unknown workbench API route' });
+}
+
+function serveWorkbenchStatic(res, reqPath) {
+  const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\/+/, '');
+  const resolved = path.resolve(WORKBENCH_PUBLIC_DIR, rel);
+  if (resolved !== WORKBENCH_PUBLIC_DIR && !resolved.startsWith(WORKBENCH_PUBLIC_DIR + path.sep)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Forbidden');
+    return;
+  }
+  if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+    const fallback = path.join(WORKBENCH_PUBLIC_DIR, 'index.html');
+    if (fs.existsSync(fallback)) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      fs.createReadStream(fallback).pipe(res);
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+    return;
+  }
+  const ext = path.extname(resolved).toLowerCase();
+  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+  fs.createReadStream(resolved).pipe(res);
+}
 
 const server = http.createServer(async (req, res) => {
-  const urlPath = (req.url || '/').split('?')[0];
+  const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+  const urlPath = parsedUrl.pathname;
 
   if (urlPath === '/healthz') {
     sendJson(res, 200, {
       ok: true,
       opencodeReady: fs.existsSync(OPENCODE_BIN_PATH),
+      dbosReady,
       proxyEnabled: PROXY_ENABLED,
     });
     return;
@@ -1037,7 +1415,6 @@ const server = http.createServer(async (req, res) => {
 
     try {
       if (urlPath === '/internal/opencode/models' && req.method === 'GET') {
-        const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
         const force = parsedUrl.searchParams.get('refresh') === '1';
         const result = await listOpenCodeModels({ force });
         sendJson(res, 200, result);
@@ -1071,8 +1448,16 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end(readinessHtml);
+  if (urlPath.startsWith('/api/workbench/')) {
+    try {
+      await handleWorkbenchApi(req, res, parsedUrl);
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: err.message });
+    }
+    return;
+  }
+
+  serveWorkbenchStatic(res, urlPath);
 });
 
 server.listen(PORT, HOST, () => {
@@ -1080,4 +1465,22 @@ server.listen(PORT, HOST, () => {
   ensureOpenCodeInstalled().catch((err) => {
     console.error(`OpenCode bootstrap error: ${err.message}`);
   });
+  dbosClient
+    .ensureWorkerRunning()
+    .then(() => {
+      dbosReady = true;
+    })
+    .catch((err) => {
+      console.error(`DBOS worker bootstrap error: ${err.message}`);
+    });
 });
+
+function handleShutdown() {
+  dbosClient.shutdown();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+process.on('SIGTERM', handleShutdown);
+process.on('SIGINT', handleShutdown);
+

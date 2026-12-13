@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-12
 decision-makers:
   - exonomyapp / exosystemsnet
@@ -40,34 +40,38 @@ Chosen option: **Option 2 (Live Per-Key Catalog Sync + Multi-Key `(provider, key
 
 ### Architectural Design
 
-1. **Best-of-Breed Per-Key Live Catalog Discovery (`Excalidraw-rs` + `exonovel` Synthesis)**:
-   * **OpenCode Per-Key Probe (`Excalidraw-rs` pattern + per-key isolation)**: For each configured OpenCode key slot (`opencode_1` -> `OPENCODE_API_KEY`, `opencode_2` -> `OPENCODE_API_KEY_2`, plus Profile keys), ExoFlow probes `opencode models` inside an isolated empty `XDG_CONFIG_HOME` (`/tmp/oc-live-probe-<slot>`) so hardcoded whitelists never mask newly released free models.
-   * **Zero-Cost Authoritative Intersection**: Results intersect with live `https://models.dev/api.json` (`cost.input === 0 && cost.output === 0 && status !== 'deprecated'`), ensuring valid zero-cost models without `-free` in their slug (such as `opencode/big-pickle`) are retained alongside `opencode/deepseek-v4.1-flash-free`, `opencode/nemotron-3.5-lightning-free`, `opencode/hy4-flash-free`, `opencode/mimo-v2.6-flash-free`, etc., while unprefixed model IDs stay synced in runtime `opencode.jsonc` (`whitelist`).
-   * **NVIDIA NIM Chat Filtering (`exonovel` pattern)**: Queries `https://integrate.api.nvidia.com/v1/models` per NVIDIA key slot and filters out non-chat/embedding/guardrail/video-detector endpoints (`embed-*`, `nvclip`, `safety-guard`, `content-safety`, `topic-control`, `gliner2-pii`, `synthetic-video-detector`, `riva-translate`), ranking conversational reasoning models (`nvidia/nemotron-3.5-lightning-30b-a3b`, `nvidia/nemotron-3-ultra-550b-a55b`, `nvidia/nemotron-3.5-super-vl-120b-a12b`, `moonshotai/kimi-k3.1-pro`, `mistralai/mistral-large-4-1t-a52b`, `minimaxai/minimax-m3.1-flash`, `z-ai/glm-5.3-flash`).
-   * **Explicit Config Propagation**: Every spawned `opencode` process explicitly inherits `XDG_CONFIG_HOME`, `OPENCODE_CONFIG_DIR`, and `OPENCODE_CONFIG` so attached MCP servers (`LadybugDB`, `codebase-memory-mcp`, `decision-model`) remain consistently available.
-2. **Optional Lazy-Loaded System-1 Decision Tier (`Julia-1-ONNX`)**:
-   * For high-frequency binary, multi-choice, or rubric classification gates (e.g., ADR triage, escalation routing) that do not require generative LLMs, ExoFlow optionally hosts `SupersonicLabs/Julia-1-ONNX` (`144.3M` params, `onnxruntime` CPU MCP server) with `DECISION_LAZY_LOAD=1` and `DECISION_IDLE_UNLOAD_SEC=300` (~35 MB idle RSS on the `2 GB` host).
+1. **Dynamic Per-Key Catalog Discovery (`Excalidraw-rs` + `exonovel` Synthesis)**:
+   * **OpenCode Per-Key Probe**: For each configured OpenCode key slot (`OPENCODE_API_KEY`, numbered overflow keys, plus optional User Profile keys), ExoFlow probes `opencode models` inside an isolated temporary `XDG_CONFIG_HOME` directory so static whitelists never hide newly released zero-cost models.
+   * **Zero-Cost Authoritative Intersection**: Discovered OpenCode models intersect live with `models.dev/api.json` (`cost.input === 0 && cost.output === 0 && status !== 'deprecated'`), ensuring valid zero-cost models without a `-free` naming suffix are retained automatically alongside `-free` models while unprefixed IDs sync cleanly into runtime `opencode` whitelists.
+   * **NVIDIA NIM Chat Filtering**: Queries NVIDIA NIM's live `/v1/models` endpoint per configured `NVIDIA_API_KEY` slot and filters out non-conversational utility endpoints (embeddings, safety/content guardrails, translation, and detection models) via pattern rules.
+   * **Explicit Config & MCP Propagation**: Every spawned CLI process inherits explicit `XDG_CONFIG_HOME`, `OPENCODE_CONFIG_DIR`, and `OPENCODE_CONFIG` paths so attached MCP servers stay consistently available.
+2. **Optional Lazy-Loaded System-1 Decision Tier**:
+   * High-frequency binary, choice, or rubric triage gates that do not require generative LLMs may invoke an optional CPU-resident lightweight classification MCP server configured with lazy startup and idle unloading to respect tight host RAM limits (`ADR-007`).
 3. **Per-Key `(provider, key_slot, model_id)` Health State, Rotation Matrix & Cooldowns**:
-   * **Multi-Account Key Collector**: Automatically discovers primary and numbered environment variables (`OPENCODE_API_KEY`, `OPENCODE_API_KEY_2`..., `NVIDIA_API_KEY`, `NVIDIA_API_KEY_2`...) plus encrypted Profile keys, assigning non-secret slot identifiers (`opencode_1`, `opencode_2`, `nvidia_1`, ...) and SHA-256 fingerprints.
-   * **Database Registry (`provider_key_models`)**: Extends `exonovel`'s `provider_models` schema with `key_slot` (`PRIMARY KEY (provider, key_slot, model_id)`), tracking `is_free`, `context_window`, `supports_tools`, `is_active`, `cooldown_until`, `deprecated_at`, `fail_count`, `avg_latency_ms`, and `last_verified_at`.
-   * **Automatic Mitigation & Failover Order**:
-     * **`404` / `410` / `model_not_found`**: Marks `(provider, key_slot, model_id)` deprecated (`deprecated_at = NOW()`, `is_active = FALSE`) and triggers live catalog refresh.
-     * **`429` / Rate-Limit / Quota**: Applies timed cooldown (`cooldown_until`, default 5 minutes) to that `(provider, key_slot, model_id)` and immediately tries the next independent key slot (`opencode_2`) or equally ranked peer provider (`nvidia_1`) without hardcoding static bias for one provider over another.
-     * **`401` / `403` Auth Error**: Marks `(provider, key_slot, '*')` cooled down (15 minutes) and escalates alert telemetry cleanly without exposing the secret.
-     * **Organic Timeout / `5xx`**: Imposes **zero synthetic client timeouts** (`ADR-010`) so true model completion latencies or genuine upstream timeouts are measured organically; applies a short circuit-breaker cooldown (3 minutes) and adjusts telemetry latency scores dynamically.
-   * **Equal Telemetry-Ranked Peer Selection (`L` / `M` / `S`)**: OpenCode, NVIDIA NIM, and future keyed providers participate on equal footing, scored continuously by empirical success rate, organic `p50`/`mean` latency, tool-calling capability, context window fit, and active cooldown state across healthy key slots (falling back gracefully to soonest-to-expire slots only if all candidates are simultaneously cooling).
+   * **Multi-Account Key Collector**: Automatically discovers primary and numbered environment keys per provider plus encrypted User Profile keys, assigning opaque non-secret slot identifiers and short SHA-256 fingerprints.
+   * **Database Registry (`provider_key_models`)**: Extends `exonovel`'s model registry with `key_slot` (`PRIMARY KEY (provider, key_slot, model_id)`), tracking cost tier, context/output limits, tool-call and modality flags (`ADR-010-001`), active state, cooldown timestamps, deprecation state, failure counts, and empirical latency metrics.
+   * **Automated Failure Mitigation**:
+     * **`404` / `410` / Missing Model**: Marks `(provider, key_slot, model_id)` deprecated (`is_active = FALSE`) and refreshes the live catalog.
+     * **`429` / Rate-Limit / Quota**: Places that `(provider, key_slot, model_id)` on a timed cooldown and advances immediately across alternate key slots or healthy models.
+     * **`401` / `403` Auth Error**: Marks `(provider, key_slot, '*')` cooled down and surfaces an alert event without logging secret values.
+     * **Upstream Execution & `5xx` Latency**: Omits synthetic client kill timers (`ADR-010`) so true execution latency is captured; genuine failures trigger short backoff cooldowns and update empirical latency rankings.
+   * **Telemetry-Ranked Provider & Model Selection**: OpenCode, NVIDIA NIM, and additional keyed providers rank dynamically by observed success rate, average latency, capability match (`L` / `M` / `S` tiers), and active cooldown state—falling back to soonest-to-expire slots only when every healthy candidate is simultaneously cooling.
 4. **Durable Failure & Orchestration Telemetry (`ADR-008`, `ADR-009`, `ADR-010`)**:
-   * Every single dispatch attempt records `provider`, `key_slot` (never the secret value), `model`, `attempt_index`, organic `duration_ms`, `exit_code`, `failure_kind`, `cooldown_applied`, and `outcome` into DBOS/telemetry (`GET /internal/opencode/telemetry` locally in the container bridge, Neon `provider_key_models` + DBOS in production).
+   * Every attempt persists `provider`, opaque `key_slot`, `model`, `duration_ms`, exit status, failure classification, cooldown applied, and final outcome into telemetry (`GET /internal/opencode/telemetry` in the runtime bridge, Neon `provider_key_models` + DBOS in production).
 
 ### Consequences
 
-* Good, because two+ independent OpenCode accounts (`OPENCODE_API_KEY` + `OPENCODE_API_KEY_2`) and NVIDIA NIM keys share load as equal telemetry-ranked peers, maximizing throughput and resilience.
-* Good, because eliminating synthetic client timeouts captures true model latency and prevents false timeout classifications (`Hy4`, reasoning models, etc.).
-* Bad, because switching models mid-task across keys or providers can alter reasoning style or context limits if the fallback model has a smaller window, requiring fallback ordering by capability tier.
+* Good, because independent multi-account OpenCode keys and NVIDIA NIM keys share load via empirical telemetry rankings, multiplying rate-limit headroom.
+* Good, because decoupling volatile model rosters and synthetic client timers from static governance keeps ADR docs stable and latency telemetry accurate over time.
+* Bad, because switching models mid-task across keys or providers can shift reasoning style or context limits if capabilities diverge, requiring capability-matched candidate filtering.
+
+### Approval Notes
+
+* **Approved (2026-12-12):** Authorized per-key live catalog syncing, multi-key rotation, cooldown mitigation, and telemetry tracking.
 
 ### Confirmation
 
-* Verified by live `GET /internal/opencode/models?refresh=1` reporting per-key catalogs for `opencode_1`, `opencode_2`, and NVIDIA chat models (`models.dev/api.json` intersected, non-chat NIM filtered), telemetry-ranked equal-peer routing with zero synthetic timeouts in `/internal/opencode/telemetry`, and successful dispatches across both OpenCode free models and NVIDIA NIM without exposing secret values.
+* Verified by live per-key catalog discovery reporting active zero-cost OpenCode models (`models.dev/api.json` intersected) and filtered NVIDIA NIM chat models, telemetry-ranked routing in `/internal/opencode/telemetry`, and cross-key/cross-provider execution without exposing credentials.
 
 ## Pros and Cons of the Options
 

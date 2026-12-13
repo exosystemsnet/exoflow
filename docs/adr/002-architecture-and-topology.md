@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-12
 decision-makers:
   - exonomyapp / exosystemsnet
@@ -60,6 +60,10 @@ Chosen option: **Option 2 (Leptos WASM + Self-Hosted `iroh-relay` & `willow25` S
 * Good, because browsers participate directly as encrypted `iroh` + `willow25` peers without third-party relay dependencies or unrecoverable browser-storage loss.
 * Good, because developers can switch any project between server-hosted droids and offline-capable local CLI execution without changing workflows.
 * Bad, because offline local droid runs introduce delayed checkpoint reconciliation into central DBOS until connectivity resumes.
+
+### Approval Notes
+
+* **Approved (2026-12-12):** Owner approved ADR-002 establishing the Rust/Leptos WASM + `iroh` + `willow25`/`meadowcap` + Local CLI architecture.
 
 ### Confirmation
 

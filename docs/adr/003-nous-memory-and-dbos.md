@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-12
 decision-makers:
   - exonomyapp / exosystemsnet
@@ -59,6 +59,10 @@ Chosen option: **Option 2 (Python DBOS Service + External MCPs + Exclusive `Endo
 * Good, because Python `dbos` matches upstream DBOS workflow durability across both Neon PostgreSQL and local SQLite WAL while sharing one lean Python runtime with `LadybugDB` on the `2 GB` production host.
 * Good, because single-target switching removes split-brain write conflicts between personal and shared memory, and LRU handle eviction keeps multi-project memory predictable.
 * Bad, because multi-process supervision on the host and local IPC serialization between Rust and Python DBOS/MCP services must be coordinated cleanly.
+
+### Approval Notes
+
+* **Approved (2026-12-12):** Owner approved ADR-003 establishing `EndoNous`/`ExoNous` exclusive switching, dual-engine Python `dbos` against isolated `exoflow` Neon PostgreSQL, and external `LadybugDB` / `codebase-memory-mcp` services.
 
 ### Confirmation
 

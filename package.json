@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
-    "build": "node --check server.js",
-    "lint": "node --check server.js"
+    "build": "node --check server.js && node --check lib/auth.js && node --check lib/dbosClient.js && node --check public/workbench/app.js",
+    "lint": "node --check server.js && node --check lib/auth.js && node --check lib/dbosClient.js && node --check public/workbench/app.js && python3 -m py_compile scripts/sql_guard.py scripts/madr_parser.py scripts/dbos_worker.py"
   },
   "engines": {
     "node": ">=22.0.0"

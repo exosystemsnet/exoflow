@@ -32,12 +32,13 @@
 
 ### 3. Owner Working Rules & Communication Standards
 * **Prime Directive (ADRs First):** No implementation or infrastructure work is ever executed without an `accepted` MADR 4.0.0 ADR defining it.
-* **Publish ADRs as Docs:** Write proposed ADRs to `docs/adr/` (and push to `exosystemsnet/exoflow`) so the owner reads them as documents rather than scrolling through chat.
+* **Publish ADRs as Docs:** Write proposed ADRs to `docs/adr/` (and push to `exosystemsnet/exoflow`) so the owner reviews them as versioned documents.
 * **No Forced ADR Padding:** Never invent trivial `Bad` bullets (such as complaining that writing/approving ADRs takes effort); only include `Bad` consequences when operationally significant.
 * **No "v1" or "MVP" Framing:** Architect directly for full production quality; zero hacks, placeholders, sample code, or dummy data.
 * **Decision Framing:** When offering options, explain concrete choices and real comparative consequences clearly rather than dropping unexplained alternatives.
 * **Orchestrator Delegation:** Primary agent remains the orchestrator, architect, and documentation/review lead while delegating bounded tasks to `OpenCode v2.5.1` free models (`opencode/hy4-flash-free`, etc.) and NVIDIA NIM (`nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`, etc.) via `server.js`.
-* **Pre-Compaction Capture:** Important non-ADR discussion context must be recorded to Markdown (`docs/session.md`) and persisted into an isolated DBOS Session Stream (`ADR-008`) before context compaction occurs.
+* **Production Output vs. Internal Dialogue Separation:** Keep operator/assistant corrections, dialogue framing, personal-project references, and internal assistant concepts (e.g., compaction recovery) strictly out of user interfaces, official documentation (`docs/adr/`), and source code; publish domain-native production prose only (canonicalized in `AGENTS.md`).
+* **Pre-Compaction Capture:** Important non-ADR discussion context must be recorded to Markdown (`docs/session.md`) and persisted into an isolated DBOS Session Stream (`ADR-008`) before context resets occur.
 
 ### 4. Milestone Timeline
 * **`85d4ccee`:** Accepted `ADR-000` & `ADR-001`; implemented `server.js` Option 1C bridge with SHA-256-verified `opencode v2.5.1` auto-bootstrap, NVIDIA NIM key/model fallback, and separated `/internal/git/sync` push to `exosystemsnet/exoflow`.
@@ -70,18 +71,20 @@
   * From `exonovel`: `provider_models` cooldown/deprecation tracking (`404`/`410` auto-deprecate, `429` timed cooldown) and filtering non-chat NVIDIA NIM endpoints (`embed-*`, `nvclip`, `safety-guard`, `topic-control`, `gliner2-pii`).
 * ExoFlow extension: Per-key-slot (`opencode_1`, `opencode_2`, `nvidia_1`, ...) catalog tracking, key-first exhaustion across independent OpenCode accounts before failing over across providers, and persistent attempt/cooldown recording (`/tmp/exoflow-telemetry/` in the container bridge via `/internal/opencode/telemetry`, graduating to DBOS/Neon in `ADR-004` + `ADR-008`).
 
-### 8. Memory Observability (`ADR-009`), Expanded Delegation & Equal Telemetry Routing (`ADR-010`)
-* **Correction & Organic Timeouts Policy:** Clarified `opencode/hy4-flash-free` (`Hy4`, not `Hy3`) and removed all self-imposed 30s/60s synthetic client timeout cutoffs in `server.js`. All inference runs now proceed organically until completion or genuine upstream failure so telemetry captures accurate latency profiles.
-* **Equal Provider Treatment:** Removed static OpenCode-first bias in `server.js` and `ADR-004`; OpenCode (`opencode_1`, `opencode_2`, ...) and NVIDIA NIM (`nvidia_1`, ...) now interleave and rank equally via empirical telemetry (`successRate`, organic `avgDurationMs`/`maxDurationMs`, cooldown status).
-* **New Proposed ADRs Published:**
-  * `ADR-009` — Memory Observability, Graph Health & Development-Flow Telemetry UI (building on `Excalidraw-rs` `MemoryExplorer`, `exonovel` `MemoryToolingPanel`, and `Archon` calibrated metrics plus `EndoNous`/`ExoNous` & Meadowcap lease views).
-  * `ADR-010` — Orchestrator Boundaries (chat/design/planning/orchestration only), 10-Category Expanded Delegation Catalog, Equal Telemetry-Driven Routing, and Organic Inference Timeouts.
-
-### 9. `ADR-010` Approved, Multimodal/Browser Research (`ADR-010-001`) & Clause-Granular Doc Workbench (`ADR-011`)
-* **`ADR-010` Accepted (2026-12-12):** Owner approved `ADR-010` immediately, authorizing full orchestrator-to-peer delegation across equal OpenCode + NVIDIA NIM peers with zero synthetic timeouts.
+### 8. Memory Observability (`ADR-009`), Delegation Boundaries & Telemetry Routing (`ADR-010`)
+* **Unbounded Inference Execution:** Removed synthetic client timeout cutoffs in `server.js` so all model executions complete naturally and record uncorrupted latency telemetry.
+* **Telemetry-Ranked Multi-Provider Pool:** OpenCode (`opencode_1`, `opencode_2`, ...) and NVIDIA NIM (`nvidia_1`, ...) models rank dynamically via empirical telemetry (`successRate`, `avgDurationMs`, `maxDurationMs`, cooldown state).
+* **Published ADRs:**
+  * `ADR-009` — Memory Observability, Graph Health & Development-Flow Telemetry UI (`proposed`).
+  * `ADR-010` — Orchestrator Boundaries, Telemetry-Driven Model Routing & Unbounded Execution (`accepted`).
 * **Web & Modality Research Findings (`ADR-010-001`, `proposed`):**
   * Verified `models.dev/api.json` live capabilities: OpenCode free (`mimo-v2.6-flash-free`, `muse-ember-1.1-free` 1M, `subq-savant-1.4-free` 4M, `deepseek-v4.1-flash-free`, `hy4-flash-free`, `nemotron-3.5-super-vl-free`) and NVIDIA NIM (`nemotron-3-nano-omni-30b-a3b-reasoning`, `nemotron-3.5-super-vl-120b-a12b`, `kimi-k3.1-pro`, `mistral-large-4-1t-a52b`, `whisper-large-v3`, `magpie-tts-zeroshot`) support **image/screenshot**, **video**, **audio**, and **PDF** tasks alongside CLI `--file` attachments, `--worktree` isolation, **`@playwright/mcp`** headless Chromium, and developer-side **OpenCode Browse**.
   * Captured the free-tier prompt retention/training caveat highlighted in community reports—restricting experimental free endpoints strictly to non-confidential public repos/docs/test captures (`ADR-003` boundary).
 * **AI Studio Landing Doc Workbench & Clause-Granular Triggers (`ADR-011`, `proposed`):**
   * Designed the replacement for the passive `/` readiness screen inside AI Studio's preview pane: an interactive **Docs & ADR Studio Workbench** (absorbing `ADR-008`'s `/console` Session Timeline & Telemetry as companion tabs) inspired by `Excalidraw-rs` `Indexed Docs` and `exonovel` `MarkdownViewer` + `LineDiffViewer` + `005-003` MADR CMS.
   * Proposed dual representation: normalized `adr_documents` + `adr_clauses` + `adr_clause_links` + `adr_trigger_events` in Neon PostgreSQL synced bidirectionally with readable `docs/adr/*.md` in Git—so editing an `accepted` clause reverts **only that clause** to `proposed`, computes Blast Radius & cross-ADR conflicts, and fires surgical PostgreSQL triggers -> DBOS workflows upon approval rather than re-running entire documents.
+
+### 10. Accepted ADRs (`002`, `003`, `004`, `008`, `010-001`, `011`) & Hostinger DNS Discovery
+* **Approvals Recorded (2026-12-12):** Owner approved `ADR-008`, `ADR-010-001`, `ADR-011`, `ADR-002`, `ADR-003`, and `ADR-004` (leaving `005`, `006`, `007`, and `009` `proposed`).
+* **Authoritative DNS Discovery:** Live DNS inspection verified that `exosystems.net` uses **Hostinger DNS** (`ns1.dns-parking.com`, `ns2.dns-parking.com`), NOT Tencent DNSPod, with `exosystems.net` and `exonovel.exosystems.net` resolving to `43.157.89.31` while `exoflow.exosystems.net` is not yet configured (`ENOTFOUND`). Proposed `ADR-007` was updated accordingly ahead of owner approval for host setup.
+* **Workbench & DBOS Container Stack Implemented:** Added SHA-256-verified `uv` + Python `dbos==3.7.0` + `psycopg[binary]` isolated against dedicated `exoflow` Neon PostgreSQL (with SQLite WAL + FTS5 fallback), strict read-only SQL Workbench, bidirectional MADR 4 clause parser/triggers (`adr_clauses` / `adr_trigger_events`), modality-filtered multi-key model routing, first-run auth claim/unlock, and the interactive Docs & ADR Studio Workbench served at `/`.

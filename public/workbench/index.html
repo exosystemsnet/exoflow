@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ExoFlow — Docs &amp; ADR Workbench</title>
+    <meta
+      name="description"
+      content="Software Development Factory tracking simultaneous workflows while orchestrating the simultaneous work of droid workers."
+    />
+    <meta property="og:title" content="ExoFlow — Docs &amp; ADR Workbench" />
+    <meta
+      property="og:description"
+      content="Software Development Factory tracking simultaneous workflows while orchestrating the simultaneous work of droid workers."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="boot-loading" class="auth-backdrop">
+      <div class="auth-card">
+        <h1 class="auth-title">ExoFlow Workbench</h1>
+        <p class="auth-subtitle">Verifying workspace session and DBOS state...</p>
+      </div>
+    </div>
+
+    <div id="auth-gate" class="auth-backdrop hidden" aria-live="polite">
+      <div class="auth-card">
+        <div class="auth-brand">ExoFlow</div>
+        <h1 id="auth-heading" class="auth-title">Unlock Workbench</h1>
+        <p id="auth-description" class="auth-subtitle">
+          Enter your operator passcode to access the ADR Workbench, Session Timeline, and SQL Console.
+        </p>
+
+        <form id="auth-form" class="auth-form">
+          <div id="auth-actor-row" class="field-group">
+            <label for="auth-actor" class="field-label">Operator Name or Email</label>
+            <input
+              id="auth-actor"
+              name="actor"
+              type="text"
+              class="text-input"
+              placeholder="owner"
+              autocomplete="username"
+            />
+          </div>
+
+          <div class="field-group">
+            <label for="auth-passcode" class="field-label">Passcode</label>
+            <input
+              id="auth-passcode"
+              name="passcode"
+              type="password"
+              class="text-input"
+              placeholder="Minimum 8 characters"
+              autocomplete="current-password"
+              required
+            />
+          </div>
+
+          <div id="auth-confirm-row" class="field-group hidden">
+            <label for="auth-passcode-confirm" class="field-label">Confirm Passcode</label>
+            <input
+              id="auth-passcode-confirm"
+              name="passcodeConfirm"
+              type="password"
+              class="text-input"
+              placeholder="Re-enter passcode"
+              autocomplete="new-password"
+            />
+          </div>
+
+          <p id="auth-error" class="error-banner hidden" role="alert"></p>
+
+          <button id="auth-submit-btn" type="submit" class="btn btn-primary btn-full">
+            Unlock Workbench
+          </button>
+        </form>
+      </div>
+    </div>
+
+    <div id="app-shell" class="app-shell hidden">
+      <header class="topbar">
+        <a href="/" class="brand-wordmark">ExoFlow</a>
+
+        <nav class="primary-tabs" aria-label="Primary Workspace Views">
+          <button type="button" class="nav-tab is-active" data-tab="adrs">
+            <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+              <polyline points="14 2 14 8 20 8" />
+              <line x1="16" y1="13" x2="8" y2="13" />
+              <line x1="16" y1="17" x2="8" y2="17" />
+            </svg>
+            <span>ADRs &amp; Docs</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="timeline">
+            <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M12 7v5l4 2" />
+            </svg>
+            <span>Session Stream</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="telemetry">
+            <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+            </svg>
+            <span>Model Telemetry</span>
+          </button>
+        </nav>
+
+        <div class="topbar-actions">
+          <button id="btn-global-git-sync" type="button" class="btn btn-primary">
+            Sync Git
+          </button>
+          <button id="btn-logout" type="button" class="btn btn-ghost">
+            Lock
+          </button>
+        </div>
+      </header>
+
+      <div id="toast-bar" class="toast-bar hidden" role="status" aria-live="polite"></div>
+
+      <main class="workspace-main">
+        <!-- TAB 1: ADRs & Docs Workbench -->
+        <section id="view-adrs" class="tab-panel">
+          <div class="workbench-grid">
+            <aside class="doc-sidebar" aria-label="ADR and Session Document Tree">
+              <div class="sidebar-controls">
+                <div class="input-with-icon">
+                  <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8" />
+                    <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                  </svg>
+                  <input
+                    id="adr-search-input"
+                    type="search"
+                    class="text-input has-icon"
+                    placeholder="Filter ADRs or docs..."
+                    aria-label="Filter ADRs or docs"
+                  />
+                </div>
+                <div class="segmented-bar" role="group" aria-label="ADR Status Filter">
+                  <button type="button" class="seg-btn is-active" data-adr-status="all">All</button>
+                  <button type="button" class="seg-btn" data-adr-status="accepted">Accepted</button>
+                  <button type="button" class="seg-btn" data-adr-status="amended">Amended</button>
+                  <button type="button" class="seg-btn" data-adr-status="proposed">Proposed</button>
+                </div>
+              </div>
+
+              <div id="adr-tree-meta" class="sidebar-meta">Loading documents...</div>
+              <ul id="adr-tree-list" class="doc-tree"></ul>
+            </aside>
+
+            <div class="doc-canvas">
+              <div id="doc-empty-state" class="panel-box hidden">
+                <h2>Select a Document</h2>
+                <p class="muted-text">Choose an ADR or docs/session.md from the left index to inspect clauses, diffs, or trigger history.</p>
+              </div>
+
+              <div id="doc-detail-container" class="hidden">
+                <div class="doc-header">
+                  <div class="doc-title-block">
+                    <div id="doc-kicker" class="doc-kicker"></div>
+                    <h1 id="doc-title" class="doc-title"></h1>
+                    <div id="doc-meta-line" class="doc-meta-line"></div>
+                  </div>
+
+                  <div class="doc-header-actions">
+                    <div class="segmented-bar" role="group" aria-label="Document View Mode">
+                      <button type="button" class="seg-btn is-active" data-doc-mode="clauses">Clauses</button>
+                      <button type="button" class="seg-btn" data-doc-mode="markdown">Markdown</button>
+                      <button type="button" class="seg-btn" data-doc-mode="raw">Raw Editor</button>
+                      <button type="button" class="seg-btn" data-doc-mode="diff">Diff</button>
+                    </div>
+                    <button id="btn-approve-doc" type="button" class="btn btn-primary hidden">
+                      Approve Document
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Mode: Clause View -->
+                <div id="doc-mode-clauses" class="mode-pane">
+                  <div id="clause-list" class="clause-list"></div>
+
+                  <div class="section-divider"></div>
+                  <div class="subpanel">
+                    <div class="subpanel-header">
+                      <h2>Clause Trigger Audit Trail</h2>
+                      <span id="trigger-count-label" class="muted-text mono-nums"></span>
+                    </div>
+                    <div id="trigger-events-container"></div>
+                  </div>
+                </div>
+
+                <!-- Mode: Rendered Markdown -->
+                <div id="doc-mode-markdown" class="mode-pane hidden">
+                  <article id="markdown-render-box" class="markdown-article"></article>
+                </div>
+
+                <!-- Mode: Raw Markdown Editor -->
+                <div id="doc-mode-raw" class="mode-pane hidden">
+                  <div class="editor-toolbar">
+                    <p class="muted-text">
+                      Saving modified sections reverts only the changed accepted clauses to proposed while keeping untouched clauses accepted.
+                    </p>
+                    <button id="btn-save-raw-md" type="button" class="btn btn-primary">
+                      Save Markdown
+                    </button>
+                  </div>
+                  <textarea id="raw-md-textarea" class="code-textarea" spellcheck="false"></textarea>
+                </div>
+
+                <!-- Mode: Unified Diff -->
+                <div id="doc-mode-diff" class="mode-pane hidden">
+                  <div class="editor-toolbar">
+                    <span id="diff-caption" class="muted-text">Showing latest edit or unsaved Raw Editor diff against saved disk Markdown.</span>
+                  </div>
+                  <pre id="diff-output" class="diff-viewer"></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: Session Stream & Read-Only SQL Workbench -->
+        <section id="view-timeline" class="tab-panel hidden">
+          <div class="timeline-shell">
+            <div class="timeline-section-panel">
+              <div class="timeline-section-header">
+                <button id="btn-toggle-timeline-panel" type="button" class="timeline-collapse-trigger" aria-expanded="true">
+                  <svg class="chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="6 9 12 15 18 9" />
+                  </svg>
+                  <svg class="timeline-accent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                    <path d="M3 3v5h5" />
+                    <path d="M12 7v5l4 2" />
+                  </svg>
+                  <h1 class="section-heading">Session Timeline &amp; Full-Text Search</h1>
+                </button>
+
+                <div class="timeline-header-right">
+                  <span id="timeline-db-summary" class="muted-text mono-nums">Loading DBOS stream...</span>
+                  <div class="timeline-action-group">
+                    <button id="btn-toggle-record-event" type="button" class="btn btn-secondary">
+                      Record Note
+                    </button>
+                    <button id="btn-export-session-md" type="button" class="btn btn-secondary">
+                      Export docs/session.md
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="timeline-panel-body" class="timeline-panel-body">
+                <!-- Collapsible Record Event Drawer -->
+                <form id="record-event-form" class="inset-form hidden">
+                  <div class="form-grid-2">
+                    <div class="field-group">
+                      <label for="ev-type" class="field-label">Event Type</label>
+                      <select id="ev-type" class="select-input">
+                        <option value="discussion">discussion</option>
+                        <option value="decision">decision</option>
+                        <option value="work">work</option>
+                        <option value="chat-turn">chat-turn</option>
+                      </select>
+                    </div>
+                    <div class="field-group">
+                      <label for="ev-visibility" class="field-label">Visibility</label>
+                      <select id="ev-visibility" class="select-input">
+                        <option value="shared">shared</option>
+                        <option value="personal">personal</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label for="ev-title" class="field-label">Title</label>
+                    <input id="ev-title" type="text" class="text-input" placeholder="Concise summary of note or decision" required />
+                  </div>
+                  <div class="field-group">
+                    <label for="ev-summary" class="field-label">Summary / Details</label>
+                    <textarea id="ev-summary" class="text-input" rows="3" placeholder="Summary, architectural decisions, or implementation notes"></textarea>
+                  </div>
+                  <div class="form-grid-2">
+                    <div class="field-group">
+                      <label for="ev-adr-id" class="field-label">Related ADR ID (optional)</label>
+                      <input id="ev-adr-id" type="text" class="text-input" placeholder="e.g. 008 or 011" />
+                    </div>
+                    <div class="field-group">
+                      <label for="ev-open-questions" class="field-label">Open Questions (one per line, optional)</label>
+                      <textarea id="ev-open-questions" class="text-input" rows="2" placeholder="Open questions awaiting decision (one per line)"></textarea>
+                    </div>
+                  </div>
+                  <div class="form-actions">
+                    <button type="submit" class="btn btn-primary">Save Event to DBOS</button>
+                    <button id="btn-cancel-record-event" type="button" class="btn btn-ghost">Cancel</button>
+                  </div>
+                </form>
+
+                <!-- Search & Filters Toolbar -->
+                <div class="filter-toolbar">
+                  <div class="input-with-icon filter-search">
+                    <svg class="input-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="11" cy="11" r="8" />
+                      <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                    </svg>
+                    <input
+                      id="timeline-search-input"
+                      type="search"
+                      class="text-input has-icon"
+                      placeholder="Search turns, decisions, prompts, files, authors"
+                      aria-label="Search session timeline"
+                    />
+                  </div>
+                  <select id="timeline-visibility-filter" class="select-input" aria-label="Visibility filter">
+                    <option value="all">Shared + My Personal</option>
+                    <option value="shared">Shared Only</option>
+                    <option value="personal">Personal Only</option>
+                  </select>
+                  <select id="timeline-author-filter" class="select-input" aria-label="Author filter">
+                    <option value="all">All Authors</option>
+                  </select>
+                  <select id="timeline-type-filter" class="select-input" aria-label="Event Type filter">
+                    <option value="all">All Types</option>
+                    <option value="decision">decision</option>
+                    <option value="discussion">discussion</option>
+                    <option value="doc-edit">doc-edit</option>
+                    <option value="workflow-trigger">workflow-trigger</option>
+                    <option value="opencode-run">opencode-run</option>
+                    <option value="git-push">git-push</option>
+                    <option value="work">work</option>
+                  </select>
+                  <select id="timeline-sort-filter" class="select-input" aria-label="Sort order">
+                    <option value="newest">Sort: Newest</option>
+                    <option value="oldest">Sort: Oldest</option>
+                  </select>
+                  <button id="btn-timeline-refresh" type="button" class="btn btn-secondary">
+                    <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 2v6h-6" />
+                      <path d="M3 12a9 9 0 0 1 15-6.7L21 8" />
+                      <path d="M3 22v-6h6" />
+                      <path d="M21 12a9 9 0 0 1-15 6.7L3 16" />
+                    </svg>
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                <!-- Timeline Events Stream -->
+                <div id="timeline-events-list" class="timeline-list"></div>
+              </div>
+            </div>
+
+            <!-- Read-Only SQL Workbench -->
+            <div class="sql-workbench panel-box">
+              <div class="subpanel-header">
+                <div>
+                  <h2>Read-Only SQL Workbench</h2>
+                  <p class="muted-text">Inspect DBOS session events, ADR clauses, and trigger queues with strict SELECT / WITH enforcement.</p>
+                </div>
+                <button id="btn-toggle-sql" type="button" class="btn btn-secondary">
+                  Hide SQL Workbench
+                </button>
+              </div>
+
+              <div id="sql-workbench-body">
+                <div class="sql-preset-row" role="group" aria-label="SQL Presets">
+                  <button type="button" class="preset-btn" data-sql-preset="events">Recent Session Events</button>
+                  <button type="button" class="preset-btn" data-sql-preset="adrs">ADR Documents &amp; Status</button>
+                  <button type="button" class="preset-btn" data-sql-preset="clauses">Proposed &amp; Amended Clauses</button>
+                  <button type="button" class="preset-btn" data-sql-preset="triggers">Trigger Outbox</button>
+                </div>
+
+                <textarea
+                  id="sql-editor"
+                  class="code-textarea sql-textarea"
+                  rows="4"
+                  spellcheck="false"
+                >SELECT event_id, event_type, adr_id, author_email, title, created_at FROM session_events ORDER BY created_at DESC</textarea>
+
+                <div class="sql-run-bar">
+                  <div class="sql-controls-left">
+                    <button id="btn-run-sql" type="button" class="btn btn-primary">
+                      Run SQL Query
+                    </button>
+                    <label class="inline-label">
+                      Row Limit
+                      <select id="sql-limit-select" class="select-input compact-select">
+                        <option value="50">50</option>
+                        <option value="100">100</option>
+                        <option value="200" selected>200</option>
+                      </select>
+                    </label>
+                  </div>
+                  <span id="sql-status-label" class="muted-text mono-nums"></span>
+                </div>
+
+                <div id="sql-dynamic-filters" class="sql-dynamic-filters hidden"></div>
+                <div id="sql-error-box" class="error-banner hidden" role="alert"></div>
+                <div id="sql-result-container" class="table-scroll"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: Model & Key Telemetry -->
+        <section id="view-telemetry" class="tab-panel hidden">
+          <div class="telemetry-shell">
+            <div class="timeline-top-strip">
+              <div>
+                <h1 class="section-heading">Model Catalog, Key Pools &amp; Latency</h1>
+                <p id="telemetry-health-summary" class="muted-text mono-nums">
+                  Loading model registry and DBOS health...
+                </p>
+              </div>
+              <button id="btn-refresh-catalog" type="button" class="btn btn-primary">
+                Refresh Live Catalog
+              </button>
+            </div>
+
+            <div id="telemetry-summary-grid" class="kpi-strip"></div>
+
+            <div class="panel-box">
+              <div class="subpanel-header">
+                <h2>Configured Key Slots</h2>
+              </div>
+              <div id="telemetry-keys-container" class="table-scroll"></div>
+            </div>
+
+            <div class="panel-box">
+              <div class="subpanel-header">
+                <h2>Model Catalog &amp; Capabilities</h2>
+                <div class="filter-inline">
+                  <select id="catalog-provider-filter" class="select-input compact-select" aria-label="Provider filter">
+                    <option value="all">All Providers</option>
+                    <option value="opencode">OpenCode Free</option>
+                    <option value="nvidia">NVIDIA NIM</option>
+                  </select>
+                  <select id="catalog-modality-filter" class="select-input compact-select" aria-label="Modality filter">
+                    <option value="all">All Modalities</option>
+                    <option value="image">Image / Vision</option>
+                    <option value="video">Video</option>
+                    <option value="audio">Audio</option>
+                    <option value="pdf">PDF</option>
+                  </select>
+                </div>
+              </div>
+              <div id="telemetry-catalog-container" class="table-scroll"></div>
+            </div>
+
+            <div class="panel-box">
+              <div class="subpanel-header">
+                <h2>Active Cooldowns &amp; Recent Attempts</h2>
+              </div>
+              <div id="telemetry-cooldowns-container" class="table-scroll"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

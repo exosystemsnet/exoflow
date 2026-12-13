@@ -1,0 +1,1530 @@
+const TOKEN_STORAGE_KEY = 'exoflow_workbench_token';
+
+const SQL_PRESETS = {
+  events:
+    'SELECT event_id, event_type, adr_id, author_email, title, created_at FROM session_events ORDER BY created_at DESC',
+  adrs: 'SELECT adr_id, status, adr_type, title, version, updated_at FROM adr_documents ORDER BY adr_id ASC',
+  clauses:
+    'SELECT clause_id, adr_id, section_kind, status, heading_text, version, updated_at FROM adr_clauses ORDER BY adr_id ASC, sort_order ASC',
+  triggers:
+    'SELECT event_id, clause_id, adr_id, trigger_kind, old_status, new_status, status, result_summary, created_at FROM adr_trigger_events ORDER BY created_at DESC',
+};
+
+const state = {
+  token: sessionStorage.getItem(TOKEN_STORAGE_KEY) || '',
+  authStatus: null,
+  activeTab: 'adrs',
+  prefs: {
+    activeTab: 'adrs',
+    selectedAdrId: '011',
+    adrStatusFilter: 'all',
+    docMode: 'clauses',
+    sqlVisible: true,
+    timelinePanelOpen: true,
+    timelineFilters: {
+      q: '',
+      visibility: 'all',
+      author: 'all',
+      event_type: 'all',
+      sort: 'newest',
+    },
+  },
+  adrs: [],
+  adrSearch: '',
+  currentAdrDetail: null,
+  editingClauseId: null,
+  lastDiff: '',
+  timelineEvents: [],
+  timelineAuthors: [],
+  expandedEventIds: new Set(),
+  timelineInitialized: false,
+  sqlLastResult: null,
+  sqlCatFilters: {},
+  telemetry: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function showToast(msg, isError = false) {
+  const bar = $('toast-bar');
+  bar.textContent = msg;
+  bar.classList.toggle('is-error', Boolean(isError));
+  bar.classList.remove('hidden');
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => bar.classList.add('hidden'), 6000);
+}
+
+async function apiFetch(url, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (state.token) {
+    headers.Authorization = `Bearer ${state.token}`;
+  }
+  if (options.body && typeof options.body === 'object' && !(options.body instanceof FormData)) {
+    headers['Content-Type'] = 'application/json; charset=utf-8';
+    options.body = JSON.stringify(options.body);
+  }
+  const resp = await fetch(url, { ...options, headers });
+  const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+  if (resp.status === 401 && url !== '/api/workbench/auth/unlock' && url !== '/api/workbench/auth/claim') {
+    state.token = '';
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    await bootstrapAuth();
+    throw new Error('Session expired; please unlock again.');
+  }
+  if (!resp.ok || data.ok === false) {
+    throw new Error(data.error || `Request failed (${resp.status})`);
+  }
+  return data;
+}
+
+function savePrefsDebounced() {
+  clearTimeout(savePrefsDebounced._timer);
+  savePrefsDebounced._timer = setTimeout(() => {
+    if (!state.token) return;
+    apiFetch('/api/workbench/prefs', {
+      method: 'PATCH',
+      body: { prefs: state.prefs },
+    }).catch(() => {
+      // Ignore background preference sync errors
+    });
+  }, 400);
+}
+
+function formatShortTime(isoStr) {
+  if (!isoStr) return '';
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return String(isoStr).slice(0, 19);
+  return dt.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+}
+
+function formatRelativeTime(isoStr) {
+  if (!isoStr) return '';
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return String(isoStr).slice(0, 19);
+  const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+  if (diffSec < 60) return 'just now';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+}
+
+function statusClass(status) {
+  const s = String(status || '').toLowerCase();
+  if (s === 'accepted' || s === 'active' || s === 'resolved' || s === 'dispatched' || s === 'decision') {
+    return 'status-accepted';
+  }
+  if (s === 'amended' || s === 'promoted' || s === 'doc-edit' || s === 'workflow-trigger' || s === 'git-push') {
+    return 'status-amended';
+  }
+  if (s === 'rejected' || s === 'error') {
+    return 'status-danger';
+  }
+  return 'status-proposed';
+}
+
+function stripMarkdownPlain(text) {
+  return String(text || '')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .trim();
+}
+
+function isSafeLinkHref(rawUrl) {
+  const u = String(rawUrl || '').trim();
+  if (!u) return false;
+  if (u.startsWith('#') || (u.startsWith('/') && !u.startsWith('//')) || u.startsWith('./')) {
+    return true;
+  }
+  try {
+    const parsed = new URL(u);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function appendInlineFormatted(parent, text) {
+  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\[[^\]]+\]\([^)]+\)|\*[^*\s][^*]*\*)/g;
+  const str = String(text || '');
+  let lastIndex = 0;
+  let match;
+
+  while ((match = tokenRegex.exec(str)) !== null) {
+    if (match.index > lastIndex) {
+      parent.appendChild(document.createTextNode(str.slice(lastIndex, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+      const code = document.createElement('code');
+      code.textContent = token.slice(1, -1);
+      parent.appendChild(code);
+    } else if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      const strong = document.createElement('strong');
+      appendInlineFormatted(strong, token.slice(2, -2));
+      parent.appendChild(strong);
+    } else if (token.startsWith('~~') && token.endsWith('~~') && token.length > 4) {
+      const del = document.createElement('del');
+      appendInlineFormatted(del, token.slice(2, -2));
+      parent.appendChild(del);
+    } else if (token.startsWith('[') && token.includes('](')) {
+      const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+      if (linkMatch && isSafeLinkHref(linkMatch[2])) {
+        const a = document.createElement('a');
+        a.href = linkMatch[2].trim();
+        if (linkMatch[2].trim().startsWith('http')) {
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+        }
+        appendInlineFormatted(a, linkMatch[1]);
+        parent.appendChild(a);
+      } else {
+        parent.appendChild(document.createTextNode(linkMatch ? linkMatch[1] : token));
+      }
+    } else if (token.startsWith('*') && token.endsWith('*') && token.length > 2) {
+      const em = document.createElement('em');
+      appendInlineFormatted(em, token.slice(1, -1));
+      parent.appendChild(em);
+    } else {
+      parent.appendChild(document.createTextNode(token));
+    }
+    lastIndex = tokenRegex.lastIndex;
+  }
+
+  if (lastIndex < str.length) {
+    parent.appendChild(document.createTextNode(str.slice(lastIndex)));
+  }
+}
+
+function renderSafeMarkdown(container, md) {
+  container.replaceChildren();
+  const lines = String(md || '').split(/\r?\n/);
+
+  let start = 0;
+  if (lines[0]?.trim() === '---') {
+    const endIdx = lines.indexOf('---', 1);
+    if (endIdx !== -1) start = endIdx + 1;
+  }
+
+  let listStack = [];
+  let tableRows = [];
+  let quoteLines = [];
+
+  function flushList() {
+    if (listStack.length > 0) {
+      container.appendChild(listStack[0].el);
+      listStack = [];
+    }
+  }
+
+  function flushQuote() {
+    if (quoteLines.length === 0) return;
+    const bq = document.createElement('blockquote');
+    renderSafeMarkdown(bq, quoteLines.join('\n'));
+    container.appendChild(bq);
+    quoteLines = [];
+  }
+
+  function flushTable() {
+    if (tableRows.length === 0) return;
+    const table = document.createElement('table');
+    const thead = document.createElement('thead');
+    const tbody = document.createElement('tbody');
+    tableRows.forEach((rowCells, idx) => {
+      if (idx === 1 && rowCells.every((c) => /^[:\s-]+$/.test(c))) return;
+      const tr = document.createElement('tr');
+      for (const cell of rowCells) {
+        const el = document.createElement(idx === 0 ? 'th' : 'td');
+        appendInlineFormatted(el, cell.trim());
+        tr.appendChild(el);
+      }
+      if (idx === 0) thead.appendChild(tr);
+      else tbody.appendChild(tr);
+    });
+    table.append(thead, tbody);
+    container.appendChild(table);
+    tableRows = [];
+  }
+
+  for (let i = start; i < lines.length; i += 1) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (/^<!--\s*exoflow:clause/.test(trimmed) || trimmed === '<!-- DBOS_TIMELINE_SNAPSHOT_START -->' || trimmed === '<!-- DBOS_TIMELINE_SNAPSHOT_END -->') {
+      continue;
+    }
+
+    if (trimmed.startsWith('>')) {
+      flushList();
+      flushTable();
+      quoteLines.push(trimmed.replace(/^>\s?/, ''));
+      continue;
+    }
+    flushQuote();
+
+    if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
+      flushList();
+      tableRows.push(trimmed.slice(1, -1).split('|'));
+      continue;
+    }
+    flushTable();
+
+    if (!trimmed) {
+      flushList();
+      continue;
+    }
+
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      flushList();
+      container.appendChild(document.createElement('hr'));
+      continue;
+    }
+
+    if (trimmed.startsWith('```')) {
+      flushList();
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      const block = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        block.push(lines[i]);
+        i += 1;
+      }
+      code.textContent = block.join('\n');
+      pre.appendChild(code);
+      container.appendChild(pre);
+      continue;
+    }
+
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      flushList();
+      const h = document.createElement(`h${hMatch[1].length}`);
+      appendInlineFormatted(h, hMatch[2]);
+      container.appendChild(h);
+      continue;
+    }
+
+    const liMatch = raw.match(/^(\s*)([*+-]|\d+\.)\s+(.+)$/);
+    if (liMatch) {
+      const indent = liMatch[1].replace(/\t/g, '  ').length;
+      const ordered = /^\d+\./.test(liMatch[2]);
+      const tagName = ordered ? 'ol' : 'ul';
+
+      while (listStack.length > 0 && indent < listStack[listStack.length - 1].indent) {
+        listStack.pop();
+      }
+      if (listStack.length === 0) {
+        listStack.push({ indent, tag: tagName, el: document.createElement(tagName) });
+      } else {
+        const top = listStack[listStack.length - 1];
+        if (indent > top.indent && top.el.lastElementChild) {
+          const sub = document.createElement(tagName);
+          top.el.lastElementChild.appendChild(sub);
+          listStack.push({ indent, tag: tagName, el: sub });
+        } else if (top.tag !== tagName && listStack.length === 1) {
+          flushList();
+          listStack.push({ indent, tag: tagName, el: document.createElement(tagName) });
+        }
+      }
+
+      const li = document.createElement('li');
+      appendInlineFormatted(li, liMatch[3]);
+      listStack[listStack.length - 1].el.appendChild(li);
+      continue;
+    }
+
+    flushList();
+    const p = document.createElement('p');
+    appendInlineFormatted(p, trimmed);
+    container.appendChild(p);
+  }
+  flushQuote();
+  flushList();
+  flushTable();
+}
+
+function renderDiff(container, diffText) {
+  container.replaceChildren();
+  const text = (diffText || '').trim();
+  if (!text) {
+    container.textContent = 'No differences detected against saved disk Markdown.';
+    return;
+  }
+  for (const line of text.split('\n')) {
+    const span = document.createElement('span');
+    if (line.startsWith('+') && !line.startsWith('+++')) span.className = 'diff-line-add';
+    else if (line.startsWith('-') && !line.startsWith('---')) span.className = 'diff-line-del';
+    else if (line.startsWith('@@')) span.className = 'diff-line-hunk';
+    span.textContent = line;
+    container.appendChild(span);
+  }
+}
+
+/* ==================== TAB SWITCHING ==================== */
+function setActiveTab(tabName) {
+  state.activeTab = tabName;
+  state.prefs.activeTab = tabName;
+  savePrefsDebounced();
+
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.tab === tabName);
+  });
+  $('view-adrs').classList.toggle('hidden', tabName !== 'adrs');
+  $('view-timeline').classList.toggle('hidden', tabName !== 'timeline');
+  $('view-telemetry').classList.toggle('hidden', tabName !== 'telemetry');
+
+  if (tabName === 'timeline') loadTimelineEvents();
+  if (tabName === 'telemetry') loadTelemetry(false);
+}
+
+/* ==================== ADRS & DOCS WORKBENCH ==================== */
+async function loadAdrList(autoSelect = true) {
+  const data = await apiFetch('/api/workbench/adrs');
+  state.adrs = data.documents || [];
+  renderAdrTree();
+  if (!autoSelect) return;
+  const targetId = state.prefs.selectedAdrId || state.adrs[0]?.adr_id;
+  if (targetId && state.adrs.some((d) => d.adr_id === targetId)) {
+    await selectAdr(targetId);
+  } else if (state.adrs.length > 0) {
+    await selectAdr(state.adrs[0].adr_id);
+  }
+}
+
+function renderAdrTree() {
+  const list = $('adr-tree-list');
+  list.replaceChildren();
+
+  const statusFilter = state.prefs.adrStatusFilter || 'all';
+  const q = state.adrSearch.trim().toLowerCase();
+
+  document.querySelectorAll('[data-adr-status]').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.adrStatus === statusFilter);
+  });
+
+  const filtered = state.adrs.filter((doc) => {
+    if (statusFilter !== 'all' && doc.status !== statusFilter) return false;
+    if (q) {
+      const hay = `${doc.adr_id} ${doc.title} ${doc.file_path} ${(doc.tags || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  $('adr-tree-meta').textContent = `${filtered.length} of ${state.adrs.length} documents`;
+
+  for (const doc of filtered) {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'doc-tree-item';
+    if (doc.parent_adr_id) btn.classList.add('is-child');
+    if (state.currentAdrDetail?.document?.adr_id === doc.adr_id) {
+      btn.classList.add('is-selected');
+    }
+
+    const title = document.createElement('span');
+    title.className = 'doc-tree-title';
+    const cleanTitle = stripMarkdownPlain(doc.title.replace(/^\d{3}\.\s*/, ''));
+    title.textContent = doc.adr_id === 'session' ? 'docs/session.md' : `${doc.adr_id} — ${cleanTitle}`;
+
+    const sub = document.createElement('span');
+    sub.className = 'doc-tree-sub';
+    const st = document.createElement('span');
+    st.className = `status-label ${statusClass(doc.status)}`;
+    st.textContent = doc.status;
+    const sep = document.createElement('span');
+    sep.textContent = '·';
+    const cnt = document.createElement('span');
+    cnt.className = 'mono-nums';
+    cnt.textContent = `${doc.clauseCounts?.accepted ?? 0}/${doc.clauseCounts?.total ?? 0} clauses`;
+
+    sub.append(st, sep, cnt);
+    btn.append(title, sub);
+    btn.addEventListener('click', () => selectAdr(doc.adr_id));
+    li.appendChild(btn);
+    list.appendChild(li);
+  }
+}
+
+async function selectAdr(adrId) {
+  const data = await apiFetch(`/api/workbench/adrs/${encodeURIComponent(adrId)}`);
+  state.currentAdrDetail = data;
+  state.editingClauseId = null;
+  state.prefs.selectedAdrId = adrId;
+  savePrefsDebounced();
+  renderAdrTree();
+  renderCurrentAdr();
+}
+
+function setDocMode(mode) {
+  state.prefs.docMode = mode;
+  savePrefsDebounced();
+  document.querySelectorAll('[data-doc-mode]').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.docMode === mode);
+  });
+  $('doc-mode-clauses').classList.toggle('hidden', mode !== 'clauses');
+  $('doc-mode-markdown').classList.toggle('hidden', mode !== 'markdown');
+  $('doc-mode-raw').classList.toggle('hidden', mode !== 'raw');
+  $('doc-mode-diff').classList.toggle('hidden', mode !== 'diff');
+
+  if (mode === 'diff') {
+    const rawCurrent = $('raw-md-textarea').value;
+    const saved = state.currentAdrDetail?.document?.raw_md || '';
+    if (rawCurrent !== saved) {
+      renderDiff($('diff-output'), computeClientLineDiff(saved, rawCurrent, state.currentAdrDetail?.document?.file_path));
+    } else {
+      renderDiff($('diff-output'), state.lastDiff);
+    }
+  }
+}
+
+function computeClientLineDiff(oldText, newText, filePath) {
+  const a = String(oldText || '').split('\n');
+  const b = String(newText || '').split('\n');
+  const out = [`--- a/${filePath || 'doc.md'}`, `+++ b/${filePath || 'doc.md'}`];
+  const max = Math.max(a.length, b.length);
+  let changes = 0;
+  for (let i = 0; i < max; i += 1) {
+    if (a[i] === b[i]) continue;
+    changes += 1;
+    out.push(`@@ line ${i + 1} @@`);
+    if (i < a.length) out.push(`-${a[i]}`);
+    if (i < b.length) out.push(`+${b[i]}`);
+  }
+  return changes > 0 ? out.join('\n') : '';
+}
+
+function renderCurrentAdr() {
+  const detail = state.currentAdrDetail;
+  if (!detail?.document) {
+    $('doc-empty-state').classList.remove('hidden');
+    $('doc-detail-container').classList.add('hidden');
+    return;
+  }
+  $('doc-empty-state').classList.add('hidden');
+  $('doc-detail-container').classList.remove('hidden');
+
+  const { document: doc, clauses = [], triggers = [] } = detail;
+  $('doc-kicker').textContent = `${doc.file_path} · type: ${doc.adr_type}`;
+  const docTitleEl = $('doc-title');
+  docTitleEl.replaceChildren();
+  appendInlineFormatted(docTitleEl, doc.title);
+
+  const metaLine = $('doc-meta-line');
+  metaLine.replaceChildren();
+  const statusSpan = document.createElement('span');
+  statusSpan.className = `status-label ${statusClass(doc.status)}`;
+  statusSpan.textContent = doc.status.toUpperCase();
+  const verSpan = document.createElement('span');
+  verSpan.className = 'mono-nums';
+  verSpan.textContent = `v${doc.version} · ${formatShortTime(doc.updated_at)}`;
+  const tagText = (doc.tags || []).length ? `Tags: ${(doc.tags || []).join(', ')}` : '';
+  metaLine.append(statusSpan, document.createTextNode(' · '), verSpan);
+  if (tagText) {
+    metaLine.append(document.createTextNode(' · '), document.createTextNode(tagText));
+  }
+
+  const hasPending = doc.adr_id !== 'session' && clauses.some((c) => c.status !== 'accepted');
+  $('btn-approve-doc').classList.toggle('hidden', !hasPending);
+
+  // Raw & Rendered Markdown
+  $('raw-md-textarea').value = doc.raw_md || '';
+  const mdBox = $('markdown-render-box');
+  mdBox.className = 'markdown-article md-prose';
+  renderSafeMarkdown(mdBox, doc.raw_md || '');
+
+  // Clause Cards
+  const clauseList = $('clause-list');
+  clauseList.replaceChildren();
+
+  for (const cl of clauses) {
+    const card = document.createElement('div');
+    card.className = 'clause-row';
+
+    const top = document.createElement('div');
+    top.className = 'clause-top';
+
+    const left = document.createElement('div');
+    const heading = document.createElement('h3');
+    heading.className = 'clause-heading';
+    appendInlineFormatted(heading, cl.heading_text || cl.section_kind);
+
+    const meta = document.createElement('div');
+    meta.className = 'clause-meta';
+    const st = document.createElement('span');
+    st.className = `status-label ${statusClass(cl.status)}`;
+    st.textContent = cl.status;
+    const cidSpan = document.createElement('span');
+    cidSpan.className = 'mono-nums';
+    cidSpan.textContent = `${cl.clause_id} · ${cl.section_kind} · v${cl.version}`;
+    meta.append(st, document.createTextNode(' · '), cidSpan);
+    left.append(heading, meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'clause-actions';
+
+    if (doc.adr_id !== 'session') {
+      const editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'btn btn-secondary btn-compact';
+      editBtn.textContent = state.editingClauseId === cl.clause_id ? 'Close Editor' : 'Edit Clause';
+      editBtn.addEventListener('click', () => {
+        state.editingClauseId = state.editingClauseId === cl.clause_id ? null : cl.clause_id;
+        renderCurrentAdr();
+      });
+      actions.appendChild(editBtn);
+
+      if (cl.status !== 'accepted') {
+        const approveBtn = document.createElement('button');
+        approveBtn.type = 'button';
+        approveBtn.className = 'btn btn-primary btn-compact';
+        approveBtn.textContent = 'Approve Clause';
+        approveBtn.addEventListener('click', () => handleApproveClause(cl.clause_id, null));
+        actions.appendChild(approveBtn);
+      }
+    }
+
+    top.append(left, actions);
+    card.appendChild(top);
+
+    const body = document.createElement('div');
+    body.className = 'clause-body md-prose';
+    if (String(cl.body_md || '').trim()) {
+      renderSafeMarkdown(body, cl.body_md);
+    } else {
+      const p = document.createElement('p');
+      p.className = 'muted-text';
+      p.textContent = 'Section heading anchor.';
+      body.appendChild(p);
+    }
+    card.appendChild(body);
+
+    if (state.editingClauseId === cl.clause_id) {
+      const edBox = document.createElement('div');
+      edBox.className = 'clause-editor-box';
+      const ta = document.createElement('textarea');
+      ta.className = 'code-textarea';
+      ta.value = cl.body_md || '';
+      const row = document.createElement('div');
+      row.className = 'form-actions';
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'btn btn-primary';
+      saveBtn.textContent = 'Save Edit (Revert Clause to Proposal)';
+      saveBtn.addEventListener('click', async () => {
+        try {
+          saveBtn.disabled = true;
+          const res = await apiFetch('/api/workbench/adrs/clause/edit', {
+            method: 'POST',
+            body: { clause_id: cl.clause_id, body_md: ta.value },
+          });
+          state.lastDiff = res.document?.diff || '';
+          state.editingClauseId = null;
+          showToast(
+            `Reverted ${cl.clause_id} to proposed; ${
+              res.workflow?.blastRadius?.impactedAdrs?.length || 0
+            } sibling ADR(s) in blast radius.`
+          );
+          await loadAdrList(false);
+          await selectAdr(doc.adr_id);
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          saveBtn.disabled = false;
+        }
+      });
+      row.appendChild(saveBtn);
+      edBox.append(ta, row);
+      card.appendChild(edBox);
+    }
+
+    if ((cl.bound_targets || []).length > 0 || (cl.required_modalities || []).length > 0) {
+      const foot = document.createElement('div');
+      foot.className = 'clause-targets';
+      if ((cl.bound_targets || []).length > 0) {
+        const tgt = document.createElement('span');
+        tgt.className = 'mono-nums';
+        tgt.textContent = `Targets: ${cl.bound_targets.slice(0, 8).join(', ')}`;
+        foot.appendChild(tgt);
+      }
+      if ((cl.required_modalities || []).length > 0) {
+        const mods = document.createElement('span');
+        mods.textContent = `Modalities: ${cl.required_modalities.join(', ')}`;
+        foot.appendChild(mods);
+      }
+      card.appendChild(foot);
+    }
+
+    const blast = cl.conflict_report || {};
+    if ((blast.warnings || []).length > 0 || (blast.impactedAdrs || []).length > 0) {
+      const warnBox = document.createElement('div');
+      warnBox.className = 'clause-blast';
+      const parts = [];
+      if ((blast.impactedAdrs || []).length > 0) {
+        parts.push(`Blast Radius: ADR-${blast.impactedAdrs.join(', ADR-')}`);
+      }
+      if ((blast.warnings || []).length > 0) {
+        parts.push(blast.warnings.slice(0, 2).join(' | '));
+      }
+      warnBox.textContent = parts.join(' — ');
+      card.appendChild(warnBox);
+    }
+
+    clauseList.appendChild(card);
+  }
+
+  // Trigger Audit Table
+  $('trigger-count-label').textContent = `${triggers.length} trigger event(s)`;
+  const trigContainer = $('trigger-events-container');
+  if (triggers.length === 0) {
+    const emptyTrig = document.createElement('p');
+    emptyTrig.className = 'muted-text';
+    emptyTrig.textContent = 'No clause trigger transitions recorded for this document yet.';
+    trigContainer.replaceChildren(emptyTrig);
+  } else {
+    renderSimpleTable(
+      trigContainer,
+      ['clause_id', 'trigger_kind', 'transition', 'status', 'result_summary', 'created_at'],
+      triggers.map((t) => ({
+        clause_id: t.clause_id,
+        trigger_kind: t.trigger_kind,
+        transition: `${t.old_status || 'new'} -> ${t.new_status}`,
+        status: t.status,
+        result_summary: t.result_summary || t.dbos_workflow_id || '',
+        created_at: formatShortTime(t.created_at),
+      }))
+    );
+  }
+
+  setDocMode(state.prefs.docMode || 'clauses');
+}
+
+async function handleApproveClause(clauseId, adrId) {
+  try {
+    const res = await apiFetch('/api/workbench/adrs/clause/approve', {
+      method: 'POST',
+      body: { clause_id: clauseId, adr_id: adrId, syncGit: false },
+    });
+    state.lastDiff = res.document?.diff || '';
+    showToast(`Approved ${res.approvedCount} clause(s) and queued DBOS trigger workflow.`);
+    await loadAdrList(false);
+    if (adrId || res.adr_id) await selectAdr(adrId || res.adr_id);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+/* ==================== SESSION STREAM & SQL WORKBENCH ==================== */
+function makeChevronSvg(className) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('class', className);
+  svg.setAttribute('aria-hidden', 'true');
+  const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+  poly.setAttribute('points', '6 9 12 15 18 9');
+  svg.appendChild(poly);
+  return svg;
+}
+
+async function loadTimelineEvents() {
+  const f = state.prefs.timelineFilters || {};
+  const qs = new URLSearchParams();
+  if (f.q) qs.set('q', f.q);
+  if (f.visibility && f.visibility !== 'all') qs.set('visibility', f.visibility);
+  if (f.author && f.author !== 'all') qs.set('author', f.author);
+  if (f.event_type && f.event_type !== 'all') qs.set('event_type', f.event_type);
+  if (f.sort) qs.set('sort', f.sort);
+
+  const [evRes, ctxRes] = await Promise.all([
+    apiFetch(`/api/workbench/session/events?${qs.toString()}`),
+    apiFetch('/api/workbench/session/context'),
+  ]);
+
+  state.timelineEvents = evRes.events || [];
+  state.timelineAuthors = evRes.authors || [];
+
+  if (!state.timelineInitialized && state.timelineEvents.length > 0) {
+    state.expandedEventIds.add(state.timelineEvents[0].event_id);
+    state.timelineInitialized = true;
+  }
+
+  const authorSelect = $('timeline-author-filter');
+  const prevAuthor = authorSelect.value || 'all';
+  authorSelect.replaceChildren(new Option('All Authors', 'all'));
+  for (const a of state.timelineAuthors) {
+    authorSelect.appendChild(new Option(a, a));
+  }
+  authorSelect.value = state.timelineAuthors.includes(prevAuthor) ? prevAuthor : 'all';
+
+  const openCount = (ctxRes.openQuestions || []).length;
+  $('timeline-db-summary').textContent = `${state.timelineEvents.length} loaded · ${openCount} open question(s) · ${
+    ctxRes.engine || 'sqlite'
+  }`;
+
+  renderTimelineEvents();
+}
+
+function renderTimelineEvents() {
+  const list = $('timeline-events-list');
+  list.replaceChildren();
+
+  if (state.timelineEvents.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'inset-form';
+    const p = document.createElement('p');
+    p.className = 'muted-text';
+    p.textContent = 'No matching session events found. Record a note or broaden your filters.';
+    empty.appendChild(p);
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const ev of state.timelineEvents) {
+    const isExpanded = state.expandedEventIds.has(ev.event_id);
+    const card = document.createElement('div');
+    card.className = `timeline-card${isExpanded ? '' : ' is-collapsed'}`;
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'timeline-card-toggle';
+    toggle.setAttribute('aria-expanded', String(isExpanded));
+
+    const headerInner = document.createElement('div');
+    const headingLine = document.createElement('div');
+    headingLine.className = 'timeline-card-heading-line';
+
+    const chev = makeChevronSvg('timeline-chevron');
+    const tSpan = document.createElement('span');
+    tSpan.className = `timeline-type-tag ${statusClass(ev.event_type)}`;
+    tSpan.textContent = ev.event_type;
+
+    const title = document.createElement('h3');
+    title.className = 'timeline-card-title';
+    appendInlineFormatted(title, ev.title);
+
+    headingLine.append(chev, tSpan, title);
+
+    const meta = document.createElement('div');
+    meta.className = 'timeline-card-meta';
+    meta.title = formatShortTime(ev.created_at);
+    const authorLabel = String(ev.author_email || 'owner').split('@')[0];
+    meta.textContent = `${authorLabel} · ${ev.branch} · ${formatRelativeTime(ev.created_at)}`;
+
+    headerInner.append(headingLine, meta);
+    toggle.appendChild(headerInner);
+    toggle.addEventListener('click', () => {
+      if (state.expandedEventIds.has(ev.event_id)) state.expandedEventIds.delete(ev.event_id);
+      else state.expandedEventIds.add(ev.event_id);
+      renderTimelineEvents();
+    });
+    card.appendChild(toggle);
+
+    const bodyWrap = document.createElement('div');
+    bodyWrap.className = 'timeline-card-body';
+
+    if (ev.summary) {
+      const sum = document.createElement('div');
+      sum.className = 'timeline-card-summary md-prose';
+      renderSafeMarkdown(sum, ev.summary);
+      bodyWrap.appendChild(sum);
+    }
+
+    const files = Array.isArray(ev.files_changed) ? ev.files_changed : [];
+    if (files.length > 0 || ev.adr_id) {
+      const linkRow = document.createElement('div');
+      linkRow.className = 'timeline-file-links';
+      if (ev.adr_id) {
+        const adrBtn = document.createElement('button');
+        adrBtn.type = 'button';
+        adrBtn.className = 'file-link-btn';
+        adrBtn.textContent = ev.adr_id === 'session' ? 'docs/session.md' : `ADR-${ev.adr_id}`;
+        adrBtn.addEventListener('click', () => {
+          setActiveTab('adrs');
+          selectAdr(ev.adr_id);
+        });
+        linkRow.appendChild(adrBtn);
+      }
+      for (const f of files.slice(0, 8)) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'file-link-btn';
+        chip.textContent = f;
+        chip.addEventListener('click', () => {
+          const match = state.adrs.find((d) => d.file_path === f);
+          if (match) {
+            setActiveTab('adrs');
+            selectAdr(match.adr_id);
+          } else {
+            showToast(`Referenced path: ${f}`);
+          }
+        });
+        linkRow.appendChild(chip);
+      }
+      bodyWrap.appendChild(linkRow);
+    }
+
+    if (isExpanded) {
+      const inset = document.createElement('div');
+      inset.className = 'timeline-inset-box';
+      const metaObj = ev.metadata || {};
+
+      if (metaObj.userPrompt) {
+        const pBlock = document.createElement('div');
+        const pTitle = document.createElement('div');
+        pTitle.className = 'inset-label is-prompt';
+        pTitle.textContent = 'Prompt / Request';
+        const pTxt = document.createElement('div');
+        pTxt.className = 'inset-content md-prose';
+        renderSafeMarkdown(pTxt, metaObj.userPrompt);
+        pBlock.append(pTitle, pTxt);
+        inset.appendChild(pBlock);
+      }
+
+      if (Array.isArray(metaObj.decisions) && metaObj.decisions.length > 0) {
+        const dBlock = document.createElement('div');
+        const dTitle = document.createElement('div');
+        dTitle.className = 'inset-label is-decision';
+        dTitle.textContent = 'Decisions';
+        const ul = document.createElement('ul');
+        ul.className = 'inset-content inset-decision-list';
+        for (const d of metaObj.decisions) {
+          const li = document.createElement('li');
+          appendInlineFormatted(li, stripMarkdownPlain(d) === d ? d : d);
+          ul.appendChild(li);
+        }
+        dBlock.append(dTitle, ul);
+        inset.appendChild(dBlock);
+      }
+
+      if (Array.isArray(metaObj.openQuestions) && metaObj.openQuestions.length > 0) {
+        const qBlock = document.createElement('div');
+        const qTitle = document.createElement('div');
+        qTitle.className = 'inset-label is-question';
+        qTitle.textContent = 'Open Questions';
+        qBlock.appendChild(qTitle);
+
+        for (const q of metaObj.openQuestions) {
+          const oqRow = document.createElement('div');
+          oqRow.className = 'oq-item';
+
+          const qText = document.createElement('div');
+          qText.className = 'inset-content';
+          const qSt = document.createElement('span');
+          qSt.className = `status-label ${statusClass(q.status)}`;
+          qSt.textContent = `[${q.status}] `;
+          qText.appendChild(qSt);
+          appendInlineFormatted(qText, q.text);
+
+          const qActs = document.createElement('div');
+          qActs.className = 'oq-actions';
+          if (q.status !== 'resolved') {
+            const resBtn = document.createElement('button');
+            resBtn.type = 'button';
+            resBtn.className = 'btn btn-secondary btn-compact';
+            resBtn.textContent = 'Resolve';
+            resBtn.addEventListener('click', () => handleTriageQuestion(ev.event_id, q.id, 'resolve'));
+            qActs.appendChild(resBtn);
+          }
+          if (q.status !== 'promoted') {
+            const proBtn = document.createElement('button');
+            proBtn.type = 'button';
+            proBtn.className = 'btn btn-primary btn-compact';
+            proBtn.textContent = 'Promote to Draft ADR';
+            proBtn.addEventListener('click', () => handleTriageQuestion(ev.event_id, q.id, 'promote'));
+            qActs.appendChild(proBtn);
+          }
+
+          oqRow.append(qText, qActs);
+          qBlock.appendChild(oqRow);
+        }
+        inset.appendChild(qBlock);
+      }
+
+      const footer = document.createElement('div');
+      footer.className = 'timeline-inset-footer mono-nums';
+      const evSpan = document.createElement('span');
+      evSpan.textContent = `Event: ${ev.event_id}`;
+      const wfSpan = document.createElement('span');
+      wfSpan.textContent = `Workflow: ${ev.dbos_workflow_id || 'local'}`;
+      const ckSpan = document.createElement('span');
+      ckSpan.textContent = `DBOS Checkpointed: ${ev.dbos_workflow_id ? 'Yes' : 'Local'}`;
+      footer.append(evSpan, wfSpan, ckSpan);
+      inset.appendChild(footer);
+
+      bodyWrap.appendChild(inset);
+    }
+
+    card.appendChild(bodyWrap);
+    list.appendChild(card);
+  }
+}
+
+async function handleTriageQuestion(eventId, questionId, action) {
+  try {
+    const res = await apiFetch('/api/workbench/session/questions/triage', {
+      method: 'POST',
+      body: { event_id: eventId, question_id: questionId, action },
+    });
+    showToast(
+      res.promotedFile ? `Promoted question to proposed draft ${res.promotedFile}` : 'Updated open question status.'
+    );
+    await loadTimelineEvents();
+    if (res.promotedFile) await loadAdrList();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function runSqlQuery() {
+  const errBox = $('sql-error-box');
+  errBox.classList.add('hidden');
+  try {
+    const sql = $('sql-editor').value;
+    const limit = Number($('sql-limit-select').value || 200);
+    const res = await apiFetch('/api/workbench/session/sql', {
+      method: 'POST',
+      body: { sql, limit },
+    });
+    state.sqlLastResult = res;
+    state.sqlCatFilters = {};
+    $('sql-status-label').textContent = `${res.rowCount} row(s) on ${res.engine}`;
+    renderSqlDynamicFilters();
+    renderSqlTable();
+  } catch (err) {
+    errBox.textContent = err.message;
+    errBox.classList.remove('hidden');
+  }
+}
+
+function renderSqlDynamicFilters() {
+  const box = $('sql-dynamic-filters');
+  box.replaceChildren();
+  const res = state.sqlLastResult;
+  if (!res || !res.rows || res.rows.length === 0) {
+    box.classList.add('hidden');
+    return;
+  }
+
+  let hasFilter = false;
+  for (const col of res.columns) {
+    const vals = Array.from(new Set(res.rows.map((r) => String(r[col] ?? '')).filter(Boolean)));
+    if (vals.length >= 2 && vals.length <= 12) {
+      hasFilter = true;
+      const sel = document.createElement('select');
+      sel.className = 'select-input compact-select';
+      sel.setAttribute('aria-label', `Filter ${col}`);
+      sel.appendChild(new Option(`${col}: All`, ''));
+      for (const v of vals.sort()) {
+        sel.appendChild(new Option(v.slice(0, 32), v));
+      }
+      sel.value = state.sqlCatFilters[col] || '';
+      sel.addEventListener('change', () => {
+        state.sqlCatFilters[col] = sel.value;
+        renderSqlTable();
+      });
+      box.appendChild(sel);
+    }
+  }
+  box.classList.toggle('hidden', !hasFilter);
+}
+
+function renderSqlTable() {
+  const container = $('sql-result-container');
+  const res = state.sqlLastResult;
+  if (!res || !res.rows) {
+    container.replaceChildren();
+    return;
+  }
+  const filteredRows = res.rows.filter((r) => {
+    for (const [col, val] of Object.entries(state.sqlCatFilters)) {
+      if (val && String(r[col] ?? '') !== val) return false;
+    }
+    return true;
+  });
+  renderSimpleTable(container, res.columns, filteredRows);
+}
+
+function renderSimpleTable(container, columns, rows) {
+  container.replaceChildren();
+  if (!rows || rows.length === 0) {
+    const p = document.createElement('p');
+    p.className = 'muted-text';
+    p.textContent = 'No rows returned.';
+    container.appendChild(p);
+    return;
+  }
+  const table = document.createElement('table');
+  table.className = 'data-table';
+  const thead = document.createElement('thead');
+  const hRow = document.createElement('tr');
+  for (const col of columns) {
+    const th = document.createElement('th');
+    th.textContent = col;
+    hRow.appendChild(th);
+  }
+  thead.appendChild(hRow);
+
+  const tbody = document.createElement('tbody');
+  for (const row of rows) {
+    const tr = document.createElement('tr');
+    for (const col of columns) {
+      const td = document.createElement('td');
+      const val = row[col];
+      if (typeof val === 'number') {
+        td.className = 'num-col';
+        td.textContent = String(val);
+      } else if (val && typeof val === 'object') {
+        td.className = 'mono-nums';
+        td.textContent = JSON.stringify(val);
+      } else {
+        const str = val == null ? '' : String(val);
+        if (/^(ev-|wf-|trg-|opencode\/|nvidia\/|\d{4}-\d{2}-\d{2})/.test(str)) {
+          td.className = 'mono-nums';
+        }
+        td.textContent = str.length > 160 ? `${str.slice(0, 157)}...` : str;
+      }
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.append(thead, tbody);
+  container.appendChild(table);
+}
+
+/* ==================== MODEL & KEY TELEMETRY ==================== */
+async function loadTelemetry(forceRefresh = false) {
+  const data = await apiFetch(`/api/workbench/telemetry${forceRefresh ? '?refresh=1' : ''}`);
+  state.telemetry = data;
+  renderTelemetry();
+}
+
+function renderTelemetry() {
+  const data = state.telemetry;
+  if (!data) return;
+
+  const { catalog = {}, telemetry = {}, workerHealth = {} } = data;
+  $('telemetry-health-summary').textContent = `OpenCode CLI ${catalog.version || 'v2.5.1'} · Refreshed ${formatShortTime(
+    catalog.refreshedAt
+  )} · DBOS Engine: ${workerHealth.engine || 'unknown'} (${workerHealth.neon?.database || 'exoflow'})`;
+
+  const kpis = [
+    { label: 'OpenCode Keys', value: catalog.opencodeKeyCount ?? 0 },
+    { label: 'NVIDIA Keys', value: catalog.nvidiaKeyCount ?? 0 },
+    { label: 'Free OpenCode Models', value: (catalog.freeOpenCodeModels || []).length },
+    { label: 'NVIDIA Chat Models', value: (catalog.liveNvidiaChatModels || []).length },
+  ];
+  const kpiStrip = $('telemetry-summary-grid');
+  kpiStrip.replaceChildren();
+  for (const k of kpis) {
+    const cell = document.createElement('div');
+    cell.className = 'kpi-cell';
+    const lbl = document.createElement('div');
+    lbl.className = 'kpi-label';
+    lbl.textContent = k.label;
+    const val = document.createElement('div');
+    val.className = 'kpi-value';
+    val.textContent = String(k.value);
+    cell.append(lbl, val);
+    kpiStrip.appendChild(cell);
+  }
+
+  // Key slots
+  const keyRows = [
+    ...(catalog.opencodeKeySlots || []).map((k) => ({
+      provider: 'opencode',
+      slot: k.slot,
+      env_secret: k.envName,
+      fingerprint: k.fingerprint,
+      status: k.ok ? 'ready' : `error: ${k.error}`,
+      models_available: (k.freeModels || []).length,
+    })),
+    ...(catalog.nvidiaKeySlots || []).map((k) => ({
+      provider: 'nvidia',
+      slot: k.slot,
+      env_secret: k.envName,
+      fingerprint: k.fingerprint,
+      status: k.ok ? 'ready' : `error: ${k.error}`,
+      models_available: (k.chatModels || []).length,
+    })),
+  ];
+  renderSimpleTable(
+    $('telemetry-keys-container'),
+    ['provider', 'slot', 'env_secret', 'fingerprint', 'status', 'models_available'],
+    keyRows
+  );
+
+  // Catalog table filtered
+  const provFilter = $('catalog-provider-filter').value;
+  const modFilter = $('catalog-modality-filter').value;
+  const statsMap = new Map((telemetry.modelStats || []).map((s) => [s.model, s]));
+
+  const modelRows = [];
+  if (provFilter === 'all' || provFilter === 'opencode') {
+    for (const id of catalog.freeOpenCodeModels || []) {
+      const m = catalog.freeOpenCodeMetadata?.[id] || {};
+      const inputs = m.modalities?.input || ['text'];
+      if (modFilter !== 'all' && !inputs.includes(modFilter)) continue;
+      const st = statsMap.get(id);
+      modelRows.push({
+        provider: 'opencode',
+        model: id,
+        modalities: inputs.join(', '),
+        context: m.contextLimit || '-',
+        runs: st?.runs ?? 0,
+        success_rate: st?.successRate != null ? `${Math.round(st.successRate * 100)}%` : 'untested',
+        avg_latency_ms: st?.avgDurationMs ?? '-',
+      });
+    }
+  }
+  if (provFilter === 'all' || provFilter === 'nvidia') {
+    for (const id of catalog.liveNvidiaChatModels || []) {
+      const m = catalog.nvidiaModelMetadata?.[id] || {};
+      const inputs = m.modalities?.input || ['text'];
+      if (modFilter !== 'all' && !inputs.includes(modFilter)) continue;
+      const st = statsMap.get(id);
+      modelRows.push({
+        provider: 'nvidia',
+        model: id,
+        modalities: inputs.join(', '),
+        context: m.contextLimit || '-',
+        runs: st?.runs ?? 0,
+        success_rate: st?.successRate != null ? `${Math.round(st.successRate * 100)}%` : 'untested',
+        avg_latency_ms: st?.avgDurationMs ?? '-',
+      });
+    }
+  }
+  renderSimpleTable(
+    $('telemetry-catalog-container'),
+    ['provider', 'model', 'modalities', 'context', 'runs', 'success_rate', 'avg_latency_ms'],
+    modelRows
+  );
+
+  // Cooldowns & recent runs
+  const cools = telemetry.activeCooldowns || [];
+  const coolRows = cools.map((c) => ({
+    provider: c.provider,
+    keySlot: c.keySlot,
+    model: c.model,
+    kind: c.kind,
+    failCount: c.failCount,
+    cooldownUntil: formatShortTime(c.cooldownUntilIso),
+    lastError: c.lastError,
+  }));
+  const coolContainer = $('telemetry-cooldowns-container');
+  if (coolRows.length > 0) {
+    renderSimpleTable(
+      coolContainer,
+      ['provider', 'keySlot', 'model', 'kind', 'failCount', 'cooldownUntil', 'lastError'],
+      coolRows
+    );
+  } else {
+    const recent = (telemetry.recentRuns || []).slice(-12).reverse().map((r) => ({
+      time: formatShortTime(r.ts),
+      provider: r.provider,
+      slot: r.keySlot,
+      model: r.model,
+      outcome: r.ok ? 'success' : 'failed',
+      duration_ms: r.durationMs,
+      detail: r.error || 'completed',
+    }));
+    renderSimpleTable(coolContainer, ['time', 'provider', 'slot', 'model', 'outcome', 'duration_ms', 'detail'], recent);
+  }
+}
+
+/* ==================== AUTH & INITIALIZATION ==================== */
+async function bootstrapAuth() {
+  $('boot-loading').classList.remove('hidden');
+  try {
+    const status = await apiFetch('/api/workbench/auth/status');
+    state.authStatus = status;
+    $('boot-loading').classList.add('hidden');
+
+    if (status.authenticated) {
+      $('auth-gate').classList.add('hidden');
+      $('app-shell').classList.remove('hidden');
+      await hydrateWorkspace();
+      return;
+    }
+
+    $('app-shell').classList.add('hidden');
+    $('auth-gate').classList.remove('hidden');
+    $('auth-error').classList.add('hidden');
+
+    if (status.setupRequired) {
+      $('auth-heading').textContent = 'Claim ExoFlow Workbench';
+      $('auth-description').textContent =
+        'No passcode is configured yet. Claim this workspace by setting a passcode (8+ characters).';
+      $('auth-confirm-row').classList.remove('hidden');
+      $('auth-submit-btn').textContent = 'Claim & Enter Workbench';
+    } else {
+      $('auth-heading').textContent = 'Unlock Workbench';
+      $('auth-description').textContent =
+        status.claimedBy
+          ? `Workspace claimed by ${status.claimedBy}. Enter your passcode to continue.`
+          : 'Enter your operator passcode to unlock the Workbench.';
+      $('auth-confirm-row').classList.add('hidden');
+      $('auth-submit-btn').textContent = 'Unlock Workbench';
+    }
+  } catch (err) {
+    $('boot-loading').classList.add('hidden');
+    $('auth-gate').classList.remove('hidden');
+    $('auth-error').textContent = err.message;
+    $('auth-error').classList.remove('hidden');
+  }
+}
+
+async function hydrateWorkspace() {
+  try {
+    const prefsRes = await apiFetch('/api/workbench/prefs');
+    if (prefsRes.prefs && typeof prefsRes.prefs === 'object') {
+      state.prefs = { ...state.prefs, ...prefsRes.prefs };
+    }
+  } catch {
+    // Use default preferences if DB prefs empty
+  }
+
+  // Restore SQL workbench visibility & Timeline collapsible state
+  $('sql-workbench-body').classList.toggle('hidden', state.prefs.sqlVisible === false);
+  $('btn-toggle-sql').textContent = state.prefs.sqlVisible === false ? 'Show SQL Workbench' : 'Hide SQL Workbench';
+
+  const panelOpen = state.prefs.timelinePanelOpen !== false;
+  $('timeline-panel-body').classList.toggle('hidden', !panelOpen);
+  $('btn-toggle-timeline-panel').setAttribute('aria-expanded', String(panelOpen));
+
+  // Restore timeline filter inputs
+  const tf = state.prefs.timelineFilters || {};
+  $('timeline-search-input').value = tf.q || '';
+  $('timeline-visibility-filter').value = tf.visibility || 'all';
+  $('timeline-type-filter').value = tf.event_type || 'all';
+  $('timeline-sort-filter').value = tf.sort || 'newest';
+
+  await loadAdrList();
+  setActiveTab(state.prefs.activeTab || 'adrs');
+}
+
+function bindEvents() {
+  $('auth-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = $('auth-error');
+    errEl.classList.add('hidden');
+    const passcode = $('auth-passcode').value;
+    const actor = $('auth-actor').value.trim() || 'owner';
+
+    try {
+      let res;
+      if (state.authStatus?.setupRequired) {
+        const confirm = $('auth-passcode-confirm').value;
+        if (passcode !== confirm) {
+          throw new Error('Passcodes do not match.');
+        }
+        res = await apiFetch('/api/workbench/auth/claim', {
+          method: 'POST',
+          body: { passcode, actor },
+        });
+      } else {
+        res = await apiFetch('/api/workbench/auth/unlock', {
+          method: 'POST',
+          body: { passcode, actor },
+        });
+      }
+      state.token = res.token;
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, res.token);
+      $('auth-passcode').value = '';
+      $('auth-passcode-confirm').value = '';
+      await bootstrapAuth();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  });
+
+  $('btn-logout').addEventListener('click', async () => {
+    try {
+      await apiFetch('/api/workbench/auth/logout', { method: 'POST', body: {} });
+    } catch {
+      // Clear local session regardless
+    }
+    state.token = '';
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    await bootstrapAuth();
+  });
+
+  $('btn-global-git-sync').addEventListener('click', async () => {
+    try {
+      $('btn-global-git-sync').disabled = true;
+      const res = await apiFetch('/api/workbench/git/sync', {
+        method: 'POST',
+        body: { message: 'chore: sync ExoFlow docs and workbench updates' },
+      });
+      showToast(
+        res.pushed
+          ? `Pushed ${res.files.length} file(s) in commit ${res.commit.slice(0, 8)} to GitHub.`
+          : `Repository clean at commit ${res.commit.slice(0, 8)}.`
+      );
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      $('btn-global-git-sync').disabled = false;
+    }
+  });
+
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    btn.addEventListener('click', () => setActiveTab(btn.dataset.tab));
+  });
+
+  $('adr-search-input').addEventListener('input', (e) => {
+    state.adrSearch = e.target.value;
+    renderAdrTree();
+  });
+
+  document.querySelectorAll('[data-adr-status]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.prefs.adrStatusFilter = btn.dataset.adrStatus;
+      savePrefsDebounced();
+      renderAdrTree();
+    });
+  });
+
+  document.querySelectorAll('[data-doc-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => setDocMode(btn.dataset.docMode));
+  });
+
+  $('btn-approve-doc').addEventListener('click', () => {
+    const id = state.currentAdrDetail?.document?.adr_id;
+    if (id) handleApproveClause(null, id);
+  });
+
+  $('btn-save-raw-md').addEventListener('click', async () => {
+    const doc = state.currentAdrDetail?.document;
+    if (!doc) return;
+    try {
+      $('btn-save-raw-md').disabled = true;
+      const res = await apiFetch('/api/workbench/adrs/doc/save', {
+        method: 'POST',
+        body: { adr_id: doc.adr_id, raw_md: $('raw-md-textarea').value },
+      });
+      state.lastDiff = res.diff || '';
+      const rev = res.revertedClauses || [];
+      showToast(
+        rev.length > 0
+          ? `Saved ${doc.file_path}; reverted modified clauses (${rev.join(', ')}) to proposal.`
+          : `Saved ${doc.file_path}.`
+      );
+      await loadAdrList(false);
+      await selectAdr(doc.adr_id);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      $('btn-save-raw-md').disabled = false;
+    }
+  });
+
+  // Timeline controls
+  $('btn-toggle-timeline-panel').addEventListener('click', () => {
+    state.prefs.timelinePanelOpen = state.prefs.timelinePanelOpen === false;
+    savePrefsDebounced();
+    $('timeline-panel-body').classList.toggle('hidden', !state.prefs.timelinePanelOpen);
+    $('btn-toggle-timeline-panel').setAttribute('aria-expanded', String(state.prefs.timelinePanelOpen));
+  });
+
+  $('btn-toggle-record-event').addEventListener('click', () => {
+    $('record-event-form').classList.toggle('hidden');
+  });
+  $('btn-cancel-record-event').addEventListener('click', () => {
+    $('record-event-form').classList.add('hidden');
+  });
+
+  $('record-event-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const qs = $('ev-open-questions')
+      .value.split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    try {
+      await apiFetch('/api/workbench/session/events', {
+        method: 'POST',
+        body: {
+          event_type: $('ev-type').value,
+          visibility: $('ev-visibility').value,
+          title: $('ev-title').value.trim(),
+          summary: $('ev-summary').value.trim(),
+          adr_id: $('ev-adr-id').value.trim() || null,
+          metadata: { openQuestions: qs },
+        },
+      });
+      $('record-event-form').reset();
+      $('record-event-form').classList.add('hidden');
+      showToast('Session note saved to DBOS.');
+      await loadTimelineEvents();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('btn-export-session-md').addEventListener('click', async () => {
+    try {
+      const res = await apiFetch('/api/workbench/session/export-md', { method: 'POST', body: {} });
+      showToast(`Exported ${res.eventCount} event(s) snapshot into docs/session.md.`);
+      await loadAdrList();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  const syncTimelineFilters = () => {
+    state.prefs.timelineFilters = {
+      q: $('timeline-search-input').value.trim(),
+      visibility: $('timeline-visibility-filter').value,
+      author: $('timeline-author-filter').value,
+      event_type: $('timeline-type-filter').value,
+      sort: $('timeline-sort-filter').value,
+    };
+    savePrefsDebounced();
+    loadTimelineEvents();
+  };
+
+  $('timeline-search-input').addEventListener('input', () => {
+    clearTimeout(syncTimelineFilters._t);
+    syncTimelineFilters._t = setTimeout(syncTimelineFilters, 280);
+  });
+  ['timeline-visibility-filter', 'timeline-author-filter', 'timeline-type-filter', 'timeline-sort-filter'].forEach((id) => {
+    $(id).addEventListener('change', syncTimelineFilters);
+  });
+  $('btn-timeline-refresh').addEventListener('click', loadTimelineEvents);
+
+  // SQL Workbench controls
+  $('btn-toggle-sql').addEventListener('click', () => {
+    state.prefs.sqlVisible = !state.prefs.sqlVisible;
+    savePrefsDebounced();
+    $('sql-workbench-body').classList.toggle('hidden', !state.prefs.sqlVisible);
+    $('btn-toggle-sql').textContent = state.prefs.sqlVisible ? 'Hide SQL Workbench' : 'Show SQL Workbench';
+  });
+
+  document.querySelectorAll('[data-sql-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      $('sql-editor').value = SQL_PRESETS[btn.dataset.sqlPreset] || SQL_PRESETS.events;
+      runSqlQuery();
+    });
+  });
+
+  $('btn-run-sql').addEventListener('click', runSqlQuery);
+
+  // Telemetry controls
+  $('btn-refresh-catalog').addEventListener('click', () => loadTelemetry(true));
+  $('catalog-provider-filter').addEventListener('change', renderTelemetry);
+  $('catalog-modality-filter').addEventListener('change', renderTelemetry);
+}
+
+bindEvents();
+bootstrapAuth();

@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-12
 decision-makers:
   - exonomyapp / exosystemsnet
@@ -22,7 +22,7 @@ tags:
 
 ## Context and Problem Statement
 
-Accepted [ADR-010](../010-orchestrator-delegation-and-model-routing.md) establishes equal telemetry-driven delegation across OpenCode and NVIDIA NIM peers for 10 text/code engineering categories. Online user reports, official OpenCode documentation, and live `models.dev/api.json` capability metadata confirm that OpenCode `v2.5.1` (`--file`, `--worktree`, MCP servers, **Playwright MCP**, and **OpenCode Browse**) plus active OpenCode free and NVIDIA NIM models also natively handle **browser automation**, **image/screenshot inspection**, **video review**, **audio/speech**, and **long-context PDF ingestion**—while warning that free experimental endpoints may retain or train on submitted prompts. ExoFlow can offload substantially more visual, browser, and multimedia verification work to peer models if `server.js` and ExoFlow's orchestrator route by modality safely.
+Accepted [ADR-010](../010-orchestrator-delegation-and-model-routing.md) establishes telemetry-driven delegation across OpenCode and NVIDIA NIM peers for 10 text/code engineering categories. Online user reports, official OpenCode documentation, and live `models.dev/api.json` capability metadata confirm that OpenCode `v2.5.1` (`--file`, `--worktree`, MCP servers, **Playwright MCP**, and **OpenCode Browse**) plus active OpenCode free and NVIDIA NIM models also natively handle **browser automation**, **image/screenshot inspection**, **video review**, **audio/speech**, and **long-context PDF ingestion**—while warning that free experimental endpoints may retain or train on submitted prompts. ExoFlow can offload substantially more visual, browser, and multimedia verification work to worker models if `server.js` and ExoFlow's orchestrator route by modality safely.
 
 ## Decision Drivers
 
@@ -68,9 +68,13 @@ Chosen option: **Option 2 (Modality-Aware Browser & Multimodal Peer Delegation)*
 
 ### Consequences
 
-* Good, because the primary orchestrator offloads live browser E2E testing, screenshot visual verification, screencast debugging, PDF analysis, and voice transcription equally across OpenCode and NVIDIA multimodal models.
+* Good, because the primary orchestrator offloads live browser E2E testing, screenshot visual verification, screencast debugging, PDF analysis, and voice transcription across verified OpenCode and NVIDIA multimodal models.
 * Good, because explicit modality filtering prevents silent failures when sending images, PDFs, or audio to text-only models.
 * Bad, because adding `@playwright/mcp` headless Chromium instances increases transient memory usage and must run bounded single-instance scopes on the `2 GB` production host (`ADR-007`).
+
+### Approval Notes
+
+* **Approved (2026-12-12):** Owner approved ADR-010-001 expanding peer delegation across browser automation and multimodal tasks.
 
 ### Confirmation
 
@@ -83,5 +87,5 @@ Chosen option: **Option 2 (Modality-Aware Browser & Multimodal Peer Delegation)*
 * Bad, because browser verification, UI screenshot audits, video bug triage, and PDF ingestion remain stuck on the primary orchestrator or manual review.
 
 ### Option 2: Modality-Aware Browser (`@playwright/mcp` + Browse) & Multimodal Peer Delegation
-* Good, because it safely unlocks ExoFlow's verified vision, video, audio, PDF, and Playwright capabilities across equal OpenCode and NVIDIA peers.
+* Good, because it safely unlocks ExoFlow's verified vision, video, audio, PDF, and Playwright capabilities across telemetry-ranked OpenCode and NVIDIA models.
 * Bad, because headless browser workers require concurrency bounds on low-RAM hosts and strict non-confidential scope filtering on free endpoints.
