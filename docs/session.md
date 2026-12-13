@@ -1,0 +1,45 @@
+# ExoFlow Session Log (Non-ADR Operational Context)
+
+> **Purpose:** Preserves important operational context, preferences, environment facts, and working rules agreed during sessions that do not belong inside formal MADR 4 ADRs, ensuring zero context loss across context compaction or container resets. Formal architectural decisions live in [`docs/adr/`](./adr/).
+
+---
+
+## 2026-12-12 — Initial Session, Environment Audit & Governance Rules
+
+### 1. Repository & Accounts
+* **Initial Import:** Workspace began as an import of `exonomyapp/ExoFlow` containing only `README.md`.
+* **Canonical Repo & Primary Identity:** Switched to `https://github.com/exosystemsnet/exoflow` under primary project email/GitHub account `exosystemsnet@gmail.com`.
+* **Reference Repositories Studied:**
+  * `exonomyapp/exonovel` — Rust/Leptos SSR+WASM workspace patterns, `did:peer:4`, `iroh`/`willow25` schemas, `Tooling & Releases` scanner, GitHub Actions SSH deploy, and `sync-console` DBOS/SQL Workbench.
+  * `coleam00/Archon` & `coleam00/cole-medin-knowledge-base` — Factory/Command Center UI (`Overview`, `Board`, `Runs`, `RunDetail`, `NeedsYou`, `Chat`, `Metrics`, `Builder`), declarative YAML workflows, and YouTube transcript knowledge base (`IsWEWB-Ownk`).
+  * `adamosophy/Excalidraw-rs` — Dual-engine DBOS Session Stream (`scripts/factory/session_dbos.py`), `MemoryExplorer.tsx` Session Timeline UI, and `2 GB` host memory envelope constraints on the shared `exosystems.net` host.
+
+### 2. AI Studio Container & Secrets Boundary
+* **Process Isolation Discovery:** AI Studio injects Secrets exclusively into the `npm run dev` process (`node server.js`), **not** into interactive agent `sh` subshells.
+* **Verified Runtime Secret Names (Values Never Logged):**
+  * GitHub & Deploy: `GITHUB_PAT`, `DEPLOY_HOST`, `DEPLOY_KEY`, `DEPLOY_USER`
+  * Databases: `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `NEON_API_KEY`
+  * Email: `BREVO_API_KEY`, `BREVO_SMTP_KEY`, `BREVO_SMTP_LOGIN`
+  * DNS / Cloud: `TENCENTCLOUD_SECRET_ID`, `TENCENTCLOUD_SECRET_KEY`, `TENCENTCLOUD_SECRET_ID_2`, `TENCENTCLOUD_SECRET_KEY_2`, `HOSTINGER_API_TOKEN`
+  * Inference: `OPENCODE_API_KEY`, `NVIDIA_API_KEY`, `GEMINI_API_KEY`
+* **10-Secret Cap & Manual OAuth Provisioning:** AI Studio's UI Secrets panel enforces a 10-slot limit; `DEPLOY_USER` (`root`) does not need a secret slot. `exonovel` on the shared instance holds no reusable OAuth configuration for ExoFlow—Google OAuth and GitHub OAuth clients will be created manually by the owner once redirect URIs (`ADR-005`) are approved.
+* **Browser Limitation:** Container has Playwright `chromium_headless_shell-1247`, not an interactive desktop browser; datacenter bot checks and 2FA/passkeys on `exosystemsnet@gmail.com` block automated headless sign-in to GCP/GitHub consoles.
+* **Tencent Cloud Credentials (`exoflow.txt` Correction):**
+  * `hermes` (`QcloudLighthouseFullAccess`) referred to an old removed deployment on the instance and is **retired/irrelevant**.
+  * `oc-worker` (UIN `200053985403`) is the active key pair holding `QcloudLighthouseFullAccess`, `QcloudCOSFullAccess`, and `QcloudDNSPodFullAccess`.
+* **Security Hygiene:** `public/assets/aistudio/` (containing uploaded attachments/screenshots/configs) is `.gitignore`-d and explicitly blocked from staging in `server.js` `/internal/git/sync`.
+* **Shared Production Host:** `exoflow.exosystems.net` shares the Linux Lighthouse instance (`43.157.89.31`) with `exonovel` (which serves on `127.0.0.1:3001`), operating under a tight host RAM envelope (~2 GB noted in `Excalidraw-rs`), requiring lean process design and strict port/directory isolation (`/opt/exoflow/`).
+
+### 3. Owner Working Rules & Communication Standards
+* **Prime Directive (ADRs First):** No implementation or infrastructure work is ever executed without an `accepted` MADR 4.0.0 ADR defining it.
+* **Publish ADRs as Docs:** Write proposed ADRs to `docs/adr/` (and push to `exosystemsnet/exoflow`) so the owner reads them as documents rather than scrolling through chat.
+* **No Forced ADR Padding:** Never invent trivial `Bad` bullets (such as complaining that writing/approving ADRs takes effort); only include `Bad` consequences when operationally significant.
+* **No "v1" or "MVP" Framing:** Architect directly for full production quality; zero hacks, placeholders, sample code, or dummy data.
+* **Decision Framing:** When offering options, explain concrete choices and real comparative consequences clearly rather than dropping unexplained alternatives.
+* **Orchestrator Delegation:** Primary agent remains the orchestrator, architect, and documentation/review lead while delegating bounded tasks to `OpenCode v2.5.1` free models (`opencode/hy4-flash-free`, etc.) and NVIDIA NIM (`nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`, etc.) via `server.js`.
+* **Pre-Compaction Capture:** Important non-ADR discussion context must be recorded to Markdown (`docs/session.md`) and persisted into an isolated DBOS Session Stream (`ADR-008`) before context compaction occurs.
+
+### 4. Milestone Timeline
+* **`85d4ccee`:** Accepted `ADR-000` & `ADR-001`; implemented `server.js` Option 1C bridge with SHA-256-verified `opencode v2.5.1` auto-bootstrap, NVIDIA NIM key/model fallback, and separated `/internal/git/sync` push to `exosystemsnet/exoflow`.
+* **`9d2cfe35`:** Drafted, audited via `opencode/hy4-flash-free`, and pushed proposed foundational ADRs `002`–`007` to `exosystemsnet/exoflow`.
+* **Pending Owner Review:** Proposed ADRs `002`–`007` and `008` awaiting owner review and approval in `docs/adr/`.
