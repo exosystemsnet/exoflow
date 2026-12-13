@@ -22,6 +22,37 @@ const OPENCODE_TARBALL_SHA256 = '44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd39
 const OPENCODE_BIN_DIR = '/tmp/exoflow-bin';
 const OPENCODE_BIN_PATH = path.join(OPENCODE_BIN_DIR, 'opencode');
 const OPENCODE_CFG_DIR = '/tmp/exoflow-opencode-cfg';
+const TELEMETRY_DIR = '/tmp/exoflow-telemetry';
+const CATALOG_CACHE_PATH = path.join(TELEMETRY_DIR, 'catalog.json');
+const COOLDOWNS_PATH = path.join(TELEMETRY_DIR, 'cooldowns.json');
+const RUNS_LOG_PATH = path.join(TELEMETRY_DIR, 'runs.jsonl');
+
+const PREFERRED_OPENCODE_ORDER = [
+  'opencode/deepseek-v4.1-flash-free',
+  'opencode/nemotron-3.5-lightning-free',
+  'opencode/big-pickle',
+  'opencode/mimo-v2.6-flash-free',
+  'opencode/flint-v1.1-free',
+  'opencode/iceman-free',
+  'opencode/hy4-flash-free',
+  'opencode/muse-ember-1.1-free',
+  'opencode/nemotron-3.5-super-vl-free',
+  'opencode/tidepool-alpha-free',
+  'opencode/subq-savant-1.4-free',
+];
+
+const PREFERRED_NVIDIA_ORDER = [
+  'nvidia/nvidia/nemotron-3.5-lightning-30b-a3b',
+  'nvidia/nvidia/nemotron-3-ultra-550b-a55b',
+  'nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'nvidia/moonshotai/kimi-k3.1-pro',
+  'nvidia/mistralai/mistral-large-4-1t-a52b',
+  'nvidia/minimaxai/minimax-m3.1-flash',
+  'nvidia/z-ai/glm-5.3-flash',
+];
+
+const NON_CHAT_NVIDIA_RE =
+  /embed|nvclip|safety-guard|content-safety|topic-control|synthetic-video-detector|gliner2-pii|riva-translate|cosmos-reason/i;
 
 const GIT_DIR = '/tmp/exoflow-git';
 const GITHUB_REPO_URL = 'https://github.com/exosystemsnet/exoflow.git';
@@ -36,6 +67,12 @@ const UPSTREAM_URL = (process.env.EXOFLOW_UPSTREAM_URL || 'https://exoflow.exosy
 const PROXY_ENABLED = process.env.EXOFLOW_PROXY_ENABLED === '1';
 
 let openCodeInstallPromise = null;
+let catalogCache = null;
+let catalogRefreshPromise = null;
+
+function ensureTelemetryDir() {
+  fs.mkdirSync(TELEMETRY_DIR, { recursive: true, mode: 0o700 });
+}
 
 function parseKeyList(raw) {
   if (!raw || typeof raw !== 'string') return [];
@@ -43,6 +80,168 @@ function parseKeyList(raw) {
     .split(/[\s,]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function collectKeyPool(prefix) {
+  const entries = [];
+  const primary = parseKeyList(process.env[prefix]);
+  for (const val of primary) {
+    entries.push({ envName: prefix, value: val });
+  }
+
+  const numbered = [];
+  for (const [k, raw] of Object.entries(process.env)) {
+    const m = k.match(new RegExp(`^${prefix}_(\\d+)$`));
+    if (!m) continue;
+    numbered.push({ index: Number(m[1]), envName: k, raw });
+  }
+  numbered.sort((a, b) => a.index - b.index);
+  for (const item of numbered) {
+    for (const val of parseKeyList(item.raw)) {
+      entries.push({ envName: item.envName, value: val });
+    }
+  }
+
+  const seen = new Set();
+  const pool = [];
+  let seq = 1;
+  for (const item of entries) {
+    if (!item.value || seen.has(item.value)) continue;
+    seen.add(item.value);
+    pool.push({
+      slot: `${prefix.toLowerCase().replace(/_api_key$/, '')}_${seq}`,
+      envName: item.envName,
+      key: item.value,
+      fingerprint: crypto.createHash('sha256').update(item.value).digest('hex').slice(0, 8),
+    });
+    seq += 1;
+  }
+  return pool;
+}
+
+function readCooldowns() {
+  ensureTelemetryDir();
+  try {
+    if (!fs.existsSync(COOLDOWNS_PATH)) return {};
+    const parsed = JSON.parse(fs.readFileSync(COOLDOWNS_PATH, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeCooldowns(map) {
+  ensureTelemetryDir();
+  fs.writeFileSync(COOLDOWNS_PATH, JSON.stringify(map, null, 2), { mode: 0o600 });
+}
+
+function cooldownKey(provider, keySlot, modelId) {
+  return `${provider}:${keySlot}:${modelId}`;
+}
+
+function isCandidateCooling(cooldowns, provider, keySlot, modelId, now = Date.now()) {
+  const specific = cooldowns[cooldownKey(provider, keySlot, modelId)];
+  const keyWide = cooldowns[cooldownKey(provider, keySlot, '*')];
+  if (keyWide && Number(keyWide.cooldownUntil) > now) return keyWide;
+  if (specific && Number(specific.cooldownUntil) > now) return specific;
+  return null;
+}
+
+function classifyFailure(errorText = '', exitCode = null) {
+  const msg = String(errorText || '');
+  if (/401|403|unauthorized|invalid.*api.?key|authentication/i.test(msg)) {
+    return { kind: 'auth', cooldownMs: 15 * 60_000, keyWide: true };
+  }
+  if (/429|rate.?limit|too many requests|quota|limit exceeded/i.test(msg)) {
+    return { kind: 'rate_limit', cooldownMs: 5 * 60_000, keyWide: false };
+  }
+  if (/404|410|model_not_found|not found|deprecated|unknown model/i.test(msg)) {
+    return { kind: 'model_missing', cooldownMs: 60 * 60_000, keyWide: false, deprecated: true };
+  }
+  if (/timeout after/i.test(msg)) {
+    return { kind: 'timeout', cooldownMs: 3 * 60_000, keyWide: false };
+  }
+  return { kind: exitCode === 0 ? 'unknown' : 'error', cooldownMs: 90_000, keyWide: false };
+}
+
+function recordTelemetryEvent(entry) {
+  ensureTelemetryDir();
+  try {
+    const line = JSON.stringify({ ts: new Date().toISOString(), ...entry });
+    fs.appendFileSync(RUNS_LOG_PATH, `${line}\n`, { mode: 0o600 });
+    const lines = fs.readFileSync(RUNS_LOG_PATH, 'utf8').trim().split('\n');
+    if (lines.length > 500) {
+      fs.writeFileSync(RUNS_LOG_PATH, `${lines.slice(-300).join('\n')}\n`, { mode: 0o600 });
+    }
+  } catch {
+    // Telemetry append must not break execution
+  }
+
+  if (entry.eventType === 'attempt') {
+    const cooldowns = readCooldowns();
+    const k = cooldownKey(entry.provider, entry.keySlot, entry.model);
+    if (entry.ok) {
+      delete cooldowns[k];
+      delete cooldowns[cooldownKey(entry.provider, entry.keySlot, '*')];
+    } else {
+      const cls = classifyFailure(entry.error, entry.exitCode);
+      const targetKey = cls.keyWide ? cooldownKey(entry.provider, entry.keySlot, '*') : k;
+      const prev = cooldowns[targetKey] || { failCount: 0 };
+      cooldowns[targetKey] = {
+        provider: entry.provider,
+        keySlot: entry.keySlot,
+        model: cls.keyWide ? '*' : entry.model,
+        kind: cls.kind,
+        deprecated: Boolean(cls.deprecated),
+        failCount: (prev.failCount || 0) + 1,
+        lastError: String(entry.error || '').slice(0, 300),
+        lastFailedAt: new Date().toISOString(),
+        cooldownUntil: Date.now() + cls.cooldownMs,
+      };
+    }
+    writeCooldowns(cooldowns);
+  }
+}
+
+function readTelemetrySummary() {
+  ensureTelemetryDir();
+  let recentRuns = [];
+  try {
+    if (fs.existsSync(RUNS_LOG_PATH)) {
+      recentRuns = fs
+        .readFileSync(RUNS_LOG_PATH, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .slice(-50)
+        .map((line) => JSON.parse(line));
+    }
+  } catch {
+    recentRuns = [];
+  }
+  const now = Date.now();
+  const cooldowns = readCooldowns();
+  const activeCooldowns = Object.values(cooldowns)
+    .filter((c) => Number(c.cooldownUntil) > now)
+    .map((c) => ({
+      ...c,
+      cooldownUntilIso: new Date(c.cooldownUntil).toISOString(),
+    }));
+  return {
+    ok: true,
+    activeCooldowns,
+    recentRuns,
+  };
+}
+
+function sortByPreference(list, preferredOrder) {
+  const rank = new Map(preferredOrder.map((m, idx) => [m, idx]));
+  return [...list].sort((a, b) => {
+    const ra = rank.has(a) ? rank.get(a) : Number.MAX_SAFE_INTEGER;
+    const rb = rank.has(b) ? rank.get(b) : Number.MAX_SAFE_INTEGER;
+    if (ra !== rb) return ra - rb;
+    return a.localeCompare(b);
+  });
 }
 
 function constantTimeMatch(a, b) {
@@ -138,17 +337,20 @@ async function ensureOpenCodeInstalled() {
   return openCodeInstallPromise;
 }
 
-function buildOpenCodeConfig({ nvidiaKey }) {
+function buildOpenCodeConfig({ nvidiaKey, freeShortWhitelist }) {
   const cfg = {
     $schema: 'https://opencode.ai/config.json',
+    enabled_providers: nvidiaKey ? ['opencode', 'nvidia'] : ['opencode'],
+    provider: {},
   };
+  if (Array.isArray(freeShortWhitelist) && freeShortWhitelist.length > 0) {
+    cfg.provider.opencode = { whitelist: freeShortWhitelist };
+  }
   if (nvidiaKey) {
-    cfg.provider = {
-      nvidia: {
-        options: {
-          baseURL: 'https://integrate.api.nvidia.com/v1',
-          apiKey: nvidiaKey,
-        },
+    cfg.provider.nvidia = {
+      options: {
+        baseURL: 'https://integrate.api.nvidia.com/v1',
+        apiKey: nvidiaKey,
       },
     };
   }
@@ -162,64 +364,183 @@ function writeTempOpenCodeConfig(cfg) {
   return cfgPath;
 }
 
-async function listOpenCodeModels() {
-  const bin = await ensureOpenCodeInstalled();
-  const opencodeKeys = parseKeyList(process.env.OPENCODE_API_KEY);
-  const nvidiaKeys = parseKeyList(process.env.NVIDIA_API_KEY);
-  const cfgPath = writeTempOpenCodeConfig(buildOpenCodeConfig({ nvidiaKey: nvidiaKeys[0] || '' }));
-
+async function fetchModelsDevFreeRegistry() {
   try {
-    const { stdout } = await execFileAsync(bin, ['models'], {
-      timeout: 30_000,
-      env: {
-        ...process.env,
-        OPENCODE_CONFIG: cfgPath,
-        ...(opencodeKeys[0] ? { OPENCODE_API_KEY: opencodeKeys[0] } : {}),
-      },
+    const resp = await fetch('https://models.dev/api.json', {
+      headers: { 'User-Agent': 'ExoFlow-Bridge/1.0' },
+      signal: AbortSignal.timeout(8_000),
     });
-    const allModels = stdout
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const freeOpenCode = allModels.filter(
-      (m) => m.startsWith('opencode/') && m.toLowerCase().includes('free')
-    );
-
-    let liveNvidiaModels = [];
-    if (nvidiaKeys[0]) {
-      try {
-        const resp = await fetch('https://integrate.api.nvidia.com/v1/models', {
-          headers: { Authorization: `Bearer ${nvidiaKeys[0]}` },
-          signal: AbortSignal.timeout(15_000),
-        });
-        if (resp.ok) {
-          const payload = await resp.json();
-          if (Array.isArray(payload.data)) {
-            liveNvidiaModels = payload.data.map((m) => `nvidia/${m.id}`);
-          }
-        }
-      } catch {
-        // Ignore transient catalog lookup failure
+    if (!resp.ok) return {};
+    const payload = await resp.json();
+    const raw = payload?.opencode?.models || {};
+    const freeMap = {};
+    for (const [shortId, meta] of Object.entries(raw)) {
+      if (
+        meta &&
+        meta.status !== 'deprecated' &&
+        meta.cost &&
+        meta.cost.input === 0 &&
+        meta.cost.output === 0
+      ) {
+        freeMap[`opencode/${shortId}`] = {
+          name: meta.name || shortId,
+          status: meta.status || 'active',
+          contextLimit: meta.limit?.context || null,
+          outputLimit: meta.limit?.output || null,
+          reasoning: Boolean(meta.reasoning),
+          toolCall: Boolean(meta.tool_call),
+        };
       }
     }
-
-    return {
-      ok: true,
-      version: OPENCODE_VERSION,
-      opencodeKeyCount: opencodeKeys.length,
-      nvidiaKeyCount: nvidiaKeys.length,
-      freeOpenCodeModels: freeOpenCode,
-      configuredNvidiaModels: allModels.filter((m) => m.startsWith('nvidia/')),
-      liveNvidiaModels,
-    };
-  } finally {
-    fs.rmSync(cfgPath, { force: true });
+    return freeMap;
+  } catch {
+    return {};
   }
 }
 
-function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, timeoutMs }) {
+async function probeOpenCodeCatalogForKey(bin, keyEntry, freeRegistry) {
+  const probeHome = path.join('/tmp', `oc-live-probe-${keyEntry.slot}`);
+  fs.mkdirSync(path.join(probeHome, 'opencode'), { recursive: true, mode: 0o700 });
+  try {
+    const { stdout } = await execFileAsync(bin, ['models'], {
+      timeout: 20_000,
+      env: {
+        ...process.env,
+        XDG_CONFIG_HOME: probeHome,
+        OPENCODE_CONFIG_DIR: path.join(probeHome, 'opencode'),
+        OPENCODE_API_KEY: keyEntry.key,
+      },
+    });
+    const allLines = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('opencode/'));
+    const hasRegistry = Object.keys(freeRegistry).length > 0;
+    const freeIds = allLines.filter((id) =>
+      hasRegistry
+        ? Object.prototype.hasOwnProperty.call(freeRegistry, id)
+        : id.endsWith('-free') || id === 'opencode/big-pickle'
+    );
+    return {
+      ok: true,
+      slot: keyEntry.slot,
+      envName: keyEntry.envName,
+      fingerprint: keyEntry.fingerprint,
+      freeModels: sortByPreference(freeIds, PREFERRED_OPENCODE_ORDER),
+      checkedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      slot: keyEntry.slot,
+      envName: keyEntry.envName,
+      fingerprint: keyEntry.fingerprint,
+      error: err.message,
+      freeModels: [],
+      checkedAt: new Date().toISOString(),
+    };
+  }
+}
+
+async function probeNvidiaCatalogForKey(keyEntry) {
+  try {
+    const resp = await fetch('https://integrate.api.nvidia.com/v1/models', {
+      headers: { Authorization: `Bearer ${keyEntry.key}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const payload = await resp.json();
+    const rawIds = Array.isArray(payload.data) ? payload.data.map((m) => `nvidia/${m.id}`) : [];
+    const chatIds = rawIds.filter((id) => !NON_CHAT_NVIDIA_RE.test(id));
+    return {
+      ok: true,
+      slot: keyEntry.slot,
+      envName: keyEntry.envName,
+      fingerprint: keyEntry.fingerprint,
+      chatModels: sortByPreference(chatIds, PREFERRED_NVIDIA_ORDER),
+      totalRawModels: rawIds.length,
+      checkedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      slot: keyEntry.slot,
+      envName: keyEntry.envName,
+      fingerprint: keyEntry.fingerprint,
+      error: err.message,
+      chatModels: [],
+      totalRawModels: 0,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+}
+
+async function listOpenCodeModels({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && catalogCache && now - catalogCache.fetchedAtMs < 300_000) {
+    return catalogCache.payload;
+  }
+  if (!force && catalogRefreshPromise) {
+    return catalogRefreshPromise;
+  }
+
+  catalogRefreshPromise = (async () => {
+    const bin = await ensureOpenCodeInstalled();
+    const opencodeKeys = collectKeyPool('OPENCODE_API_KEY');
+    const nvidiaKeys = collectKeyPool('NVIDIA_API_KEY');
+    const freeRegistry = await fetchModelsDevFreeRegistry();
+
+    const opencodeProbes = await Promise.all(
+      (opencodeKeys.length ? opencodeKeys : [{ slot: 'opencode_anon', envName: 'NONE', key: '', fingerprint: 'none' }]).map(
+        (k) => probeOpenCodeCatalogForKey(bin, k, freeRegistry)
+      )
+    );
+    const nvidiaProbes = await Promise.all(nvidiaKeys.map((k) => probeNvidiaCatalogForKey(k)));
+
+    const unionOpenCode = sortByPreference(
+      Array.from(
+        new Set(
+          opencodeProbes.flatMap((p) => p.freeModels).length
+            ? opencodeProbes.flatMap((p) => p.freeModels)
+            : Object.keys(freeRegistry)
+        )
+      ),
+      PREFERRED_OPENCODE_ORDER
+    );
+    const unionNvidia = sortByPreference(
+      Array.from(new Set(nvidiaProbes.flatMap((p) => p.chatModels))),
+      PREFERRED_NVIDIA_ORDER
+    );
+
+    const payload = {
+      ok: true,
+      version: OPENCODE_VERSION,
+      refreshedAt: new Date().toISOString(),
+      opencodeKeyCount: opencodeKeys.length,
+      nvidiaKeyCount: nvidiaKeys.length,
+      opencodeKeySlots: opencodeProbes,
+      nvidiaKeySlots: nvidiaProbes,
+      freeOpenCodeModels: unionOpenCode,
+      freeOpenCodeMetadata: freeRegistry,
+      liveNvidiaChatModels: unionNvidia,
+    };
+
+    ensureTelemetryDir();
+    fs.writeFileSync(CATALOG_CACHE_PATH, JSON.stringify(payload, null, 2), { mode: 0o600 });
+    catalogCache = { fetchedAtMs: Date.now(), payload };
+    return payload;
+  })().finally(() => {
+    catalogRefreshPromise = null;
+  });
+
+  return catalogRefreshPromise;
+}
+
+function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, freeShortWhitelist, timeoutMs }) {
   return new Promise((resolve) => {
-    const cfgPath = writeTempOpenCodeConfig(buildOpenCodeConfig({ nvidiaKey }));
+    const cfgPath = writeTempOpenCodeConfig(buildOpenCodeConfig({ nvidiaKey, freeShortWhitelist }));
     const args = ['run', '--format', 'json'];
     if (model) {
       args.push('--model', model);
@@ -245,7 +566,7 @@ function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, t
         settled = true;
         child.kill('SIGKILL');
         fs.rmSync(cfgPath, { force: true });
-        resolve({ ok: false, error: `Timeout after ${timeoutMs}ms`, stdout, stderr });
+        resolve({ ok: false, error: `Timeout after ${timeoutMs}ms`, exitCode: null, stdout, stderr });
       }
     }, timeoutMs);
 
@@ -281,10 +602,17 @@ function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, t
       }
 
       const errorEvent = events.find((e) => e.type === 'error');
+      const errorMsg =
+        errorEvent?.error?.message ||
+        (typeof errorEvent?.error === 'string' ? errorEvent.error : '') ||
+        stderr.trim() ||
+        (code !== 0 ? `Exit code ${code}` : '');
+
       if (code === 0 && !errorEvent && (textParts.length > 0 || events.length > 0)) {
         resolve({
           ok: true,
           model,
+          exitCode: code,
           text: textParts.join('\n').trim(),
           events,
         });
@@ -293,7 +621,7 @@ function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, t
           ok: false,
           model,
           exitCode: code,
-          error: errorEvent?.error?.message || stderr.trim() || `Exit code ${code}`,
+          error: errorMsg || `Exit code ${code}`,
           events,
         });
       }
@@ -307,50 +635,113 @@ async function dispatchOpenCodeRun(body) {
     throw new Error('prompt is required');
   }
   const cwd = typeof body.cwd === 'string' && body.cwd.startsWith(ROOT_DIR) ? body.cwd : ROOT_DIR;
-  const timeoutMs = Number(body.timeoutMs) > 0 ? Math.min(Number(body.timeoutMs), 240_000) : 90_000;
+  const timeoutMs = Number(body.timeoutMs) > 0 ? Math.min(Number(body.timeoutMs), 240_000) : 60_000;
 
   const bin = await ensureOpenCodeInstalled();
-  const opencodeKeys = parseKeyList(process.env.OPENCODE_API_KEY);
-  const nvidiaKeys = parseKeyList(process.env.NVIDIA_API_KEY);
+  const opencodeKeys = collectKeyPool('OPENCODE_API_KEY');
+  const nvidiaKeys = collectKeyPool('NVIDIA_API_KEY');
+  const catalog = await listOpenCodeModels({ force: Boolean(body.refreshCatalog) });
+  const freeShortWhitelist = catalog.freeOpenCodeModels.map((id) =>
+    id.startsWith('opencode/') ? id.slice('opencode/'.length) : id
+  );
 
-  const catalog = await listOpenCodeModels();
-  const defaultCandidates = [
-    ...catalog.freeOpenCodeModels,
-    ...catalog.configuredNvidiaModels,
-  ];
-  const requestedModels = Array.isArray(body.models)
-    ? body.models
-    : typeof body.model === 'string' && body.model.trim()
-      ? [body.model.trim(), ...defaultCandidates.filter((m) => m !== body.model.trim())]
-      : defaultCandidates;
+  let orderedModels;
+  if (Array.isArray(body.models) && body.models.length > 0) {
+    orderedModels = body.models;
+  } else if (typeof body.model === 'string' && body.model.trim()) {
+    const requested = body.model.trim();
+    const restOpenCode = catalog.freeOpenCodeModels.filter((m) => m !== requested);
+    const restNvidia = catalog.liveNvidiaChatModels.filter((m) => m !== requested);
+    orderedModels = requested.startsWith('nvidia/')
+      ? [requested, ...restNvidia, ...restOpenCode]
+      : [requested, ...restOpenCode, ...restNvidia];
+  } else if (Array.isArray(body.providers) && body.providers[0] === 'nvidia') {
+    orderedModels = [...catalog.liveNvidiaChatModels, ...catalog.freeOpenCodeModels];
+  } else {
+    orderedModels = [...catalog.freeOpenCodeModels, ...catalog.liveNvidiaChatModels];
+  }
+
+  const candidatePairs = [];
+  for (const model of orderedModels) {
+    const isNvidia = model.startsWith('nvidia/');
+    if (isNvidia) {
+      for (const k of nvidiaKeys) {
+        const slotInfo = catalog.nvidiaKeySlots.find((s) => s.slot === k.slot);
+        if (slotInfo && slotInfo.ok && slotInfo.chatModels.length > 0 && !slotInfo.chatModels.includes(model)) {
+          continue;
+        }
+        candidatePairs.push({ provider: 'nvidia', model, keyInfo: k });
+      }
+    } else {
+      const pool = opencodeKeys.length
+        ? opencodeKeys
+        : [{ slot: 'opencode_anon', envName: 'NONE', key: '', fingerprint: 'none' }];
+      for (const k of pool) {
+        const slotInfo = catalog.opencodeKeySlots.find((s) => s.slot === k.slot);
+        if (slotInfo && slotInfo.ok && slotInfo.freeModels.length > 0 && !slotInfo.freeModels.includes(model)) {
+          continue;
+        }
+        candidatePairs.push({ provider: 'opencode', model, keyInfo: k });
+      }
+    }
+  }
+
+  const cooldowns = readCooldowns();
+  const now = Date.now();
+  const activePairs = [];
+  const coolingPairs = [];
+  for (const pair of candidatePairs) {
+    const c = isCandidateCooling(cooldowns, pair.provider, pair.keyInfo.slot, pair.model, now);
+    if (c) {
+      coolingPairs.push({ ...pair, cooldownUntil: Number(c.cooldownUntil) || now });
+    } else {
+      activePairs.push(pair);
+    }
+  }
+  coolingPairs.sort((a, b) => a.cooldownUntil - b.cooldownUntil);
+  const queue = activePairs.length > 0 ? [...activePairs, ...coolingPairs] : coolingPairs;
 
   const attempts = [];
-  for (const model of requestedModels) {
-    const isNvidia = model.startsWith('nvidia/');
-    const keyPool = isNvidia ? nvidiaKeys : opencodeKeys.length ? opencodeKeys : [''];
-    if (isNvidia && keyPool.length === 0) continue;
+  for (const pair of queue) {
+    const t0 = Date.now();
+    const result = await runOpenCodeAttempt({
+      bin,
+      prompt,
+      model: pair.model,
+      cwd,
+      opencodeKey: pair.provider === 'opencode' ? pair.keyInfo.key : '',
+      nvidiaKey: pair.provider === 'nvidia' ? pair.keyInfo.key : '',
+      freeShortWhitelist,
+      timeoutMs,
+    });
+    const durationMs = Date.now() - t0;
 
-    for (let idx = 0; idx < keyPool.length; idx += 1) {
-      const result = await runOpenCodeAttempt({
-        bin,
-        prompt,
-        model,
-        cwd,
-        opencodeKey: isNvidia ? '' : keyPool[idx],
-        nvidiaKey: isNvidia ? keyPool[idx] : '',
-        timeoutMs,
-      });
-      attempts.push({ model, keyIndex: idx, ok: result.ok, error: result.error || null });
-      if (result.ok) {
-        return {
-          ok: true,
-          model,
-          keyIndex: idx,
-          text: result.text,
-          events: result.events,
-          attempts,
-        };
-      }
+    const attemptRecord = {
+      eventType: 'attempt',
+      provider: pair.provider,
+      model: pair.model,
+      keySlot: pair.keyInfo.slot,
+      envName: pair.keyInfo.envName,
+      ok: result.ok,
+      durationMs,
+      exitCode: result.exitCode ?? null,
+      error: result.error || null,
+    };
+    attempts.push(attemptRecord);
+    recordTelemetryEvent(attemptRecord);
+
+    if (result.ok) {
+      return {
+        ok: true,
+        provider: pair.provider,
+        model: pair.model,
+        keySlot: pair.keyInfo.slot,
+        envName: pair.keyInfo.envName,
+        durationMs,
+        text: result.text,
+        events: result.events,
+        attempts,
+      };
     }
   }
 
@@ -566,8 +957,14 @@ const server = http.createServer(async (req, res) => {
 
     try {
       if (urlPath === '/internal/opencode/models' && req.method === 'GET') {
-        const result = await listOpenCodeModels();
+        const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        const force = parsedUrl.searchParams.get('refresh') === '1';
+        const result = await listOpenCodeModels({ force });
         sendJson(res, 200, result);
+        return;
+      }
+      if (urlPath === '/internal/opencode/telemetry' && req.method === 'GET') {
+        sendJson(res, 200, readTelemetrySummary());
         return;
       }
       if (urlPath === '/internal/opencode/run' && req.method === 'POST') {
