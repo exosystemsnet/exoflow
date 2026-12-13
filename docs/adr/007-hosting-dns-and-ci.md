@@ -1,0 +1,78 @@
+---
+status: "proposed"
+date: 2026-12-12
+decision-makers:
+  - exonomyapp / exosystemsnet
+consulted: []
+informed: []
+type: "infrastructure"
+tags:
+  - hosting
+  - tencent-cloud
+  - dnspod
+  - github-actions
+  - systemd
+  - ci-cd
+---
+
+# 007. Production Hosting (`exoflow.exosystems.net`), Tencent DNSPod & GitHub Actions CI/CD
+
+## Context and Problem Statement
+
+ExoFlow runs in production at `https://exoflow.exosystems.net`, co-hosted on the same Tencent Cloud Lighthouse Linux instance (`43.157.89.31`) that currently runs `exonovel`, while all Rust/Leptos compilation and artifact packaging run in GitHub Actions under `exosystemsnet/exoflow`. Both applications must remain cleanly isolated on disk, ports, systemd units, and environment files, while DNS for `exoflow.exosystems.net` is provisioned via Tencent Cloud `oc-worker` (`QcloudDNSPodFullAccess`, `QcloudLighthouseFullAccess`, `QcloudCOSFullAccess`).
+
+## Decision Drivers
+
+* Isolate ExoFlow completely from `exonovel` on the shared Linux host (`/opt/exoflow/`, dedicated local ports separate from `exonovel`'s `3001`, dedicated systemd units, separate reverse-proxy vhost).
+* Manage DNS (`exoflow.exosystems.net`) and host firewall/ports (HTTP/HTTPS + `iroh-relay` ports) via the active Tencent Cloud **`oc-worker`** credentials (explicitly ignoring the retired `hermes` credential history).
+* Compile and test exclusively in GitHub Actions (`cargo check` SSR & WASM, `cargo test`, `cargo leptos build --release`) and deploy immutable release packages to the host via SSH (`DEPLOY_HOST`, `DEPLOY_KEY`, `DEPLOY_USER=root`).
+* Publish structured CI and deploy failure diagnostics directly to GitHub Check Runs so orchestration agents read failures via API without manual log copy-pasting.
+
+## Considered Options
+
+* **Option 1: On-instance `cargo build` + manual Nginx/DNS edits** — Pull git directly onto the Lighthouse host and compile Rust on the production box.
+* **Option 2: GitHub Actions Immutable Artifact Deploy + Isolated `/opt/exoflow/` Host Stack & Automated DNSPod** — Compile/test in GitHub Actions, ship verified release packages + DBOS sidecar over SSH, isolate `/opt/exoflow/` from `/opt/exonovel/`, and automate `exoflow.exosystems.net` DNS via Tencent `oc-worker`.
+
+## Decision Outcome
+
+Chosen option: **Option 2 (GitHub Actions Immutable Artifact Deploy + Isolated `/opt/exoflow/` Host Stack & Automated DNSPod)**, because building on GitHub runners avoids CPU/RAM spikes on the shared production Lighthouse instance and keeps `exonovel` completely undisturbed.
+
+### Architectural Design
+
+1. **Host Isolation on `43.157.89.31`**:
+   * Application root: `/opt/exoflow/` (binary, WASM `site/`, `docs/`, `dbos-sidecar/`, `/opt/exoflow/env` `0600`).
+   * Persistent data root: `/var/lib/exoflow/` (`exonous.db`, `endonous.db`, per-project MCP index directories, isolated droid git worktrees).
+   * Coordinated systemd units:
+     * `exoflow-server.service` (Leptos SSR + Axum API on dedicated localhost port, e.g., `127.0.0.1:3002`, distinct from `exonovel`'s `3001`)
+     * `exoflow-dbos.service` (DBOS Node/TS sidecar on dedicated localhost port, e.g., `127.0.0.1:3003`)
+     * `exoflow-iroh-relay.service` (Self-hosted `iroh-relay` bridged over TLS reverse proxy + required QUIC/STUN firewall ports)
+     * Supervised external MCP units/runners (`LadybugDB`, `codebase-memory-mcp`)
+   * Reverse proxy vhost for `exoflow.exosystems.net` (HTTPS TLS + WebSocket/SSE pass-through + `iroh-relay` routing), never altering `exonovel`'s existing vhost or systemd configuration.
+2. **DNS & Cloud Automation (`oc-worker`)**:
+   * Use Tencent Cloud `oc-worker` API credentials (`TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` with DNSPod + Lighthouse permissions) to create/verify the `A` record for `exoflow.exosystems.net` → `43.157.89.31` and open required `iroh-relay` firewall ports.
+3. **GitHub Actions Pipeline (`.github/workflows/deploy.yml` & `.github/dependabot.yml`)**:
+   * Runs `cargo check -p exoflow-server --all-targets --features ssr`, `cargo check -p exoflow-frontend --target wasm32-unknown-unknown --features hydrate`, `cargo test`, `cargo leptos build --release`, and packages artifacts + DBOS sidecar.
+   * Deploys to `/opt/exoflow/` over SSH (`DEPLOY_HOST`, `DEPLOY_KEY`, `root`), runs `/api/health` SHA parity checks (`gitSha == github.sha`), and publishes failure diagnostics to GitHub Check Runs (`checks: write`).
+   * Dependabot scoped to `versioning-strategy: "lockfile-only"` weekly for installed `Cargo.lock` and GitHub Actions (plus `cleanup-dependabot.yml` on closed PRs), leaving external/uninstalled tooling discovery to ExoFlow's Stack Scanner.
+4. **AI Studio Live Preview Switch**:
+   * Once `https://exoflow.exosystems.net/api/health` is verified live, activate `EXOFLOW_PROXY_ENABLED=1` in the AI Studio bridge (`ADR-001`) so the AI Studio preview renders the live `exoflow.exosystems.net` application directly.
+
+### Consequences
+
+* Good, because `exonovel` experiences zero port, directory, or build-CPU interference on the shared server.
+* Good, because rollbacks and SHA-verified deployments remain deterministic and reproducible from GitHub Actions.
+* Bad, because adding an `iroh-relay` and DBOS sidecar requires opening explicit firewall/vhost routes alongside standard HTTPS during initial provisioning.
+
+### Confirmation
+
+* Verified by Tencent DNSPod API returning the live `exoflow.exosystems.net` record, `exoflow-server` + `exoflow-dbos` + `exoflow-iroh-relay` active in `systemd`, `https://exoflow.exosystems.net/api/health` matching `github.sha`, `exonovel` remaining healthy on `127.0.0.1:3001`, and AI Studio port `3000` proxying `exoflow.exosystems.net` cleanly.
+
+## Pros and Cons of the Options
+
+### Option 1: On-instance `cargo build` + manual Nginx/DNS edits
+* Good, because no CI workflow setup is needed initially.
+* Bad, because Rust compilation on the shared production instance risks OOM/CPU starvation for `exonovel` and leaves deployments non-reproducible.
+
+### Option 2: GitHub Actions Immutable Artifact Deploy + Isolated `/opt/exoflow/` Host Stack & Automated DNSPod
+* Good, because compilation runs free on GitHub Actions, deployments are SHA-verified, and `exonovel` stays completely isolated.
+* Bad, because GitHub Actions secrets (`DEPLOY_HOST`, `DEPLOY_KEY`, `DATABASE_URL`, `DATABASE_URL_UNPOOLED`) must be provisioned in `exosystemsnet/exoflow`.
