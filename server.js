@@ -203,22 +203,93 @@ function recordTelemetryEvent(entry) {
   }
 }
 
-function readTelemetrySummary() {
+function readAllTelemetryRuns() {
   ensureTelemetryDir();
-  let recentRuns = [];
   try {
-    if (fs.existsSync(RUNS_LOG_PATH)) {
-      recentRuns = fs
-        .readFileSync(RUNS_LOG_PATH, 'utf8')
-        .trim()
-        .split('\n')
-        .filter(Boolean)
-        .slice(-50)
-        .map((line) => JSON.parse(line));
-    }
+    if (!fs.existsSync(RUNS_LOG_PATH)) return [];
+    return fs
+      .readFileSync(RUNS_LOG_PATH, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
   } catch {
-    recentRuns = [];
+    return [];
   }
+}
+
+function computeModelStats(runs) {
+  const byModel = new Map();
+  for (const r of runs) {
+    if (r.eventType !== 'attempt' || !r.model) continue;
+    const key = `${r.provider || 'unknown'}:${r.model}`;
+    const entry = byModel.get(key) || {
+      provider: r.provider || 'unknown',
+      model: r.model,
+      runs: 0,
+      successes: 0,
+      failures: 0,
+      totalDurationMs: 0,
+      maxDurationMs: 0,
+      lastRunAt: null,
+      lastError: null,
+    };
+    entry.runs += 1;
+    if (r.ok) {
+      entry.successes += 1;
+    } else {
+      entry.failures += 1;
+      entry.lastError = r.error || null;
+    }
+    const dur = Number(r.durationMs) || 0;
+    entry.totalDurationMs += dur;
+    if (dur > entry.maxDurationMs) entry.maxDurationMs = dur;
+    entry.lastRunAt = r.ts || entry.lastRunAt;
+    byModel.set(key, entry);
+  }
+  return Array.from(byModel.values()).map((e) => ({
+    provider: e.provider,
+    model: e.model,
+    runs: e.runs,
+    successes: e.successes,
+    failures: e.failures,
+    successRate: e.runs > 0 ? Number((e.successes / e.runs).toFixed(3)) : null,
+    avgDurationMs: e.runs > 0 ? Math.round(e.totalDurationMs / e.runs) : null,
+    maxDurationMs: e.maxDurationMs,
+    lastRunAt: e.lastRunAt,
+    lastError: e.lastError,
+  }));
+}
+
+function interleaveEqualPeers(listA, listB) {
+  const out = [];
+  const maxLen = Math.max(listA.length, listB.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    if (i < listA.length) out.push(listA[i]);
+    if (i < listB.length) out.push(listB[i]);
+  }
+  return out;
+}
+
+function rankEqualPeersWithTelemetry(models, stats) {
+  const statMap = new Map(stats.map((s) => [s.model, s]));
+  return models
+    .map((model, idx) => {
+      const s = statMap.get(model);
+      if (!s || s.runs === 0) {
+        return { model, idx, score: 0.7 - idx * 0.001 };
+      }
+      const successScore = s.successRate ?? 0.5;
+      const latencyPenalty = Math.min(0.4, (s.avgDurationMs || 0) / 180_000);
+      return { model, idx, score: successScore - latencyPenalty };
+    })
+    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
+    .map((x) => x.model);
+}
+
+function readTelemetrySummary() {
+  const allRuns = readAllTelemetryRuns();
+  const recentRuns = allRuns.slice(-50);
   const now = Date.now();
   const cooldowns = readCooldowns();
   const activeCooldowns = Object.values(cooldowns)
@@ -230,6 +301,7 @@ function readTelemetrySummary() {
   return {
     ok: true,
     activeCooldowns,
+    modelStats: computeModelStats(allRuns),
     recentRuns,
   };
 }
@@ -561,14 +633,17 @@ function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, f
     let stderr = '';
     let settled = false;
 
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        child.kill('SIGKILL');
-        fs.rmSync(cfgPath, { force: true });
-        resolve({ ok: false, error: `Timeout after ${timeoutMs}ms`, exitCode: null, stdout, stderr });
-      }
-    }, timeoutMs);
+    const timer =
+      Number(timeoutMs) > 0
+        ? setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              child.kill('SIGKILL');
+              fs.rmSync(cfgPath, { force: true });
+              resolve({ ok: false, error: `Caller timeout after ${timeoutMs}ms`, exitCode: null, stdout, stderr });
+            }
+          }, Number(timeoutMs))
+        : null;
 
     child.stdout.on('data', (d) => {
       stdout += d.toString('utf8');
@@ -580,7 +655,7 @@ function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, f
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       fs.rmSync(cfgPath, { force: true });
 
       const events = [];
@@ -635,7 +710,7 @@ async function dispatchOpenCodeRun(body) {
     throw new Error('prompt is required');
   }
   const cwd = typeof body.cwd === 'string' && body.cwd.startsWith(ROOT_DIR) ? body.cwd : ROOT_DIR;
-  const timeoutMs = Number(body.timeoutMs) > 0 ? Math.min(Number(body.timeoutMs), 240_000) : 60_000;
+  const timeoutMs = Number(body.timeoutMs) > 0 ? Number(body.timeoutMs) : null;
 
   const bin = await ensureOpenCodeInstalled();
   const opencodeKeys = collectKeyPool('OPENCODE_API_KEY');
@@ -645,20 +720,25 @@ async function dispatchOpenCodeRun(body) {
     id.startsWith('opencode/') ? id.slice('opencode/'.length) : id
   );
 
+  const telemetryStats = computeModelStats(readAllTelemetryRuns());
+  const equalBaseline = rankEqualPeersWithTelemetry(
+    interleaveEqualPeers(catalog.freeOpenCodeModels, catalog.liveNvidiaChatModels),
+    telemetryStats
+  );
+
   let orderedModels;
   if (Array.isArray(body.models) && body.models.length > 0) {
     orderedModels = body.models;
   } else if (typeof body.model === 'string' && body.model.trim()) {
     const requested = body.model.trim();
-    const restOpenCode = catalog.freeOpenCodeModels.filter((m) => m !== requested);
-    const restNvidia = catalog.liveNvidiaChatModels.filter((m) => m !== requested);
-    orderedModels = requested.startsWith('nvidia/')
-      ? [requested, ...restNvidia, ...restOpenCode]
-      : [requested, ...restOpenCode, ...restNvidia];
-  } else if (Array.isArray(body.providers) && body.providers[0] === 'nvidia') {
-    orderedModels = [...catalog.liveNvidiaChatModels, ...catalog.freeOpenCodeModels];
+    orderedModels = [requested, ...equalBaseline.filter((m) => m !== requested)];
+  } else if (Array.isArray(body.providers) && body.providers.length > 0) {
+    const allowedProviders = new Set(body.providers);
+    orderedModels = equalBaseline.filter((m) =>
+      m.startsWith('nvidia/') ? allowedProviders.has('nvidia') : allowedProviders.has('opencode')
+    );
   } else {
-    orderedModels = [...catalog.freeOpenCodeModels, ...catalog.liveNvidiaChatModels];
+    orderedModels = equalBaseline;
   }
 
   const candidatePairs = [];

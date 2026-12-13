@@ -52,22 +52,22 @@ Chosen option: **Option 2 (Live Per-Key Catalog Sync + Multi-Key `(provider, key
    * **Database Registry (`provider_key_models`)**: Extends `exonovel`'s `provider_models` schema with `key_slot` (`PRIMARY KEY (provider, key_slot, model_id)`), tracking `is_free`, `context_window`, `supports_tools`, `is_active`, `cooldown_until`, `deprecated_at`, `fail_count`, `avg_latency_ms`, and `last_verified_at`.
    * **Automatic Mitigation & Failover Order**:
      * **`404` / `410` / `model_not_found`**: Marks `(provider, key_slot, model_id)` deprecated (`deprecated_at = NOW()`, `is_active = FALSE`) and triggers live catalog refresh.
-     * **`429` / Rate-Limit / Quota**: Applies timed cooldown (`cooldown_until`, default 5 minutes) to that `(provider, key_slot, model_id)` and immediately tries the next independent key slot (`opencode_2`) for the requested model/tier before rotating models or crossing providers to NVIDIA NIM.
+     * **`429` / Rate-Limit / Quota**: Applies timed cooldown (`cooldown_until`, default 5 minutes) to that `(provider, key_slot, model_id)` and immediately tries the next independent key slot (`opencode_2`) or equally ranked peer provider (`nvidia_1`) without hardcoding static bias for one provider over another.
      * **`401` / `403` Auth Error**: Marks `(provider, key_slot, '*')` cooled down (15 minutes) and escalates alert telemetry cleanly without exposing the secret.
-     * **Timeout / `5xx`**: Applies a short circuit-breaker cooldown (3 minutes) and demotes latency ranking so slow checkpoints stop blocking fast models (`deepseek-v4.1-flash-free`, `nemotron-3.5-lightning-free`) on subsequent runs.
-   * **Capability-Matched Tiers (`L` / `M` / `S`)**: Supports ordering candidates by capability tier (`L` DeepSeek/Hy4/Ultra, `M` Nemotron 3.5 Lightning/Flint/Flash, `S` MiMo/Bolt) across healthy key slots, falling back gracefully to soonest-to-expire slots only if all candidates are simultaneously cooling.
-4. **Durable Failure & Orchestration Telemetry (`ADR-008`)**:
-   * Every single dispatch attempt records `provider`, `key_slot` (never the secret value), `model`, `attempt_index`, `duration_ms`, `exit_code`, `failure_kind`, `cooldown_applied`, and `outcome` into DBOS/telemetry (`GET /internal/opencode/telemetry` locally in the container bridge, Neon `provider_key_models` + DBOS in production).
+     * **Organic Timeout / `5xx`**: Imposes **zero synthetic client timeouts** (`ADR-010`) so true model completion latencies or genuine upstream timeouts are measured organically; applies a short circuit-breaker cooldown (3 minutes) and adjusts telemetry latency scores dynamically.
+   * **Equal Telemetry-Ranked Peer Selection (`L` / `M` / `S`)**: OpenCode, NVIDIA NIM, and future keyed providers participate on equal footing, scored continuously by empirical success rate, organic `p50`/`mean` latency, tool-calling capability, context window fit, and active cooldown state across healthy key slots (falling back gracefully to soonest-to-expire slots only if all candidates are simultaneously cooling).
+4. **Durable Failure & Orchestration Telemetry (`ADR-008`, `ADR-009`, `ADR-010`)**:
+   * Every single dispatch attempt records `provider`, `key_slot` (never the secret value), `model`, `attempt_index`, organic `duration_ms`, `exit_code`, `failure_kind`, `cooldown_applied`, and `outcome` into DBOS/telemetry (`GET /internal/opencode/telemetry` locally in the container bridge, Neon `provider_key_models` + DBOS in production).
 
 ### Consequences
 
-* Good, because two+ independent OpenCode accounts (`OPENCODE_API_KEY` + `OPENCODE_API_KEY_2`) double free-tier rate-limit capacity seamlessly before crossing over to NVIDIA NIM chat models.
-* Good, because every timeout, rate limit, and deprecation is recorded durably with automatic cooldowns—eliminating silent repeat failures on stalled models.
+* Good, because two+ independent OpenCode accounts (`OPENCODE_API_KEY` + `OPENCODE_API_KEY_2`) and NVIDIA NIM keys share load as equal telemetry-ranked peers, maximizing throughput and resilience.
+* Good, because eliminating synthetic client timeouts captures true model latency and prevents false timeout classifications (`Hy4`, reasoning models, etc.).
 * Bad, because switching models mid-task across keys or providers can alter reasoning style or context limits if the fallback model has a smaller window, requiring fallback ordering by capability tier.
 
 ### Confirmation
 
-* Verified by live `GET /internal/opencode/models?refresh=1` reporting per-key catalogs for `opencode_1`, `opencode_2`, and NVIDIA chat models (`models.dev/api.json` intersected, non-chat NIM filtered), simulated/live `429`/timeout tests triggering key-slot failover + cooldown entries in `/internal/opencode/telemetry`, and successful dispatches across both OpenCode free models and NVIDIA NIM without exposing secret values.
+* Verified by live `GET /internal/opencode/models?refresh=1` reporting per-key catalogs for `opencode_1`, `opencode_2`, and NVIDIA chat models (`models.dev/api.json` intersected, non-chat NIM filtered), telemetry-ranked equal-peer routing with zero synthetic timeouts in `/internal/opencode/telemetry`, and successful dispatches across both OpenCode free models and NVIDIA NIM without exposing secret values.
 
 ## Pros and Cons of the Options
 
