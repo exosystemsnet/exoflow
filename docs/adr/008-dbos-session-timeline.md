@@ -57,6 +57,9 @@ Chosen option: **Option 3 (Isolated Dual-Engine DBOS Session Stream + `Excalidra
 3. **Clickable `Files Changed` & `ADR` Chips**: Clicking an ADR path or file chip opens a clean side-by-side MADR 4 reader/diff drawer directly inside `/console` so docs can be read and approved without scrolling through chat.
 4. **Full `ExoNovel`-Parity Read-Only SQL Workbench**: Preserves manual SQL presets (`Recent Session Events`, `Chat & Decisions`, `Open Questions`, `DBOS Workflows`, `OpenCode Model & Fallback Telemetry`), strict `SELECT`/`WITH` validation (`BEGIN READ ONLY` + `3000ms` timeout / SQLite `mode=ro`), 200-row pagination, and dynamic column-aware categorical `<select>` filters.
 5. **Compaction Recovery Endpoint (`GET /internal/session/context`)**: Single call returning recent turns, active decisions, unresolved open questions, and current `docs/adr/` approval statuses for instant agent rehydration after context compaction.
+6. **Cross-ADR Engine Alignment & Persisted `/console` UI Preferences**:
+   * **Unified Python `dbos` Continuum (`ADR-003` & `ADR-007`)**: The container `/console` worker and production `exoflow-dbos.service` share the exact same Python `dbos` + `psycopg[binary]` + `sqlite3` WAL schema and isolated `exoflow` Neon PostgreSQL database—so timelines captured during pre-deployment ADR work migrate cleanly into `exoflow.exosystems.net` with zero schema translation.
+   * **Persisted `/console` Preferences (`ADR-006`)**: Active filters (`Shared + My Personal`, author, event type, sort order), expanded panel states (SQL Workbench, Timeline cards, ADR reader drawer), and last viewed ADR persist in the isolated `exoflow` database keyed by loopbacked operator/user profile—preventing layout resets across container restarts without exposing unauthenticated pre-auth state.
 
 ### Consequences
 

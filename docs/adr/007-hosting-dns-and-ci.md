@@ -19,11 +19,12 @@ tags:
 
 ## Context and Problem Statement
 
-ExoFlow runs in production at `https://exoflow.exosystems.net`, co-hosted on the same Tencent Cloud Lighthouse Linux instance (`43.157.89.31`) that currently runs `exonovel`, while all Rust/Leptos compilation and artifact packaging run in GitHub Actions under `exosystemsnet/exoflow`. Both applications must remain cleanly isolated on disk, ports, systemd units, and environment files, while DNS for `exoflow.exosystems.net` is provisioned via Tencent Cloud `oc-worker` (`QcloudDNSPodFullAccess`, `QcloudLighthouseFullAccess`, `QcloudCOSFullAccess`).
+ExoFlow runs in production at `https://exoflow.exosystems.net`, co-hosted on the same `2 GB` RAM Tencent Cloud Lighthouse Linux instance (`43.157.89.31`) whose permanent workload alongside ExoFlow is `exonovel` (serving on `127.0.0.1:3001`; `ExoFactory` is temporary/exploratory and will retire once ExoFlow is operational, so it is excluded from permanent capacity planning). All Rust/Leptos compilation and artifact packaging run in GitHub Actions under `exosystemsnet/exoflow`. Both permanent applications must remain cleanly isolated on disk, ports, systemd units, memory cgroups, and environment files, while DNS for `exoflow.exosystems.net` is provisioned via Tencent Cloud `oc-worker` (`QcloudDNSPodFullAccess`, `QcloudLighthouseFullAccess`, `QcloudCOSFullAccess`).
 
 ## Decision Drivers
 
-* Isolate ExoFlow completely from `exonovel` on the shared Linux host (`/opt/exoflow/`, dedicated local ports separate from `exonovel`'s `3001`, dedicated systemd units, separate reverse-proxy vhost).
+* Isolate ExoFlow completely from `exonovel` on the shared `2 GB` Linux host (`/opt/exoflow/`, dedicated local ports separate from `exonovel`'s `3001`, dedicated systemd units, separate reverse-proxy vhost, and bounded systemd memory caps alongside `zram`/swap) while excluding retiring `ExoFactory` from permanent load budgets.
+* Align production durability with the unified Python `dbos` + `psycopg[binary]` + `sqlite3` engine (`ADR-003` & `ADR-008`) inside an isolated `exoflow` Neon PostgreSQL database—eliminating any Node/TS sidecar rewrite or runtime drift.
 * Manage DNS (`exoflow.exosystems.net`) and host firewall/ports (HTTP/HTTPS + `iroh-relay` ports) via the active Tencent Cloud **`oc-worker`** credentials (explicitly ignoring the retired `hermes` credential history).
 * Compile and test exclusively in GitHub Actions (`cargo check` SSR & WASM, `cargo test`, `cargo leptos build --release`) and deploy immutable release packages to the host via SSH (`DEPLOY_HOST`, `DEPLOY_KEY`, `DEPLOY_USER=root`).
 * Publish structured CI and deploy failure diagnostics directly to GitHub Check Runs so orchestration agents read failures via API without manual log copy-pasting.
@@ -31,27 +32,27 @@ ExoFlow runs in production at `https://exoflow.exosystems.net`, co-hosted on the
 ## Considered Options
 
 * **Option 1: On-instance `cargo build` + manual Nginx/DNS edits** — Pull git directly onto the Lighthouse host and compile Rust on the production box.
-* **Option 2: GitHub Actions Immutable Artifact Deploy + Isolated `/opt/exoflow/` Host Stack & Automated DNSPod** — Compile/test in GitHub Actions, ship verified release packages + DBOS sidecar over SSH, isolate `/opt/exoflow/` from `/opt/exonovel/`, and automate `exoflow.exosystems.net` DNS via Tencent `oc-worker`.
+* **Option 2: GitHub Actions Immutable Artifact Deploy + Isolated `/opt/exoflow/` Host Stack, Python DBOS Worker & Automated DNSPod** — Compile/test in GitHub Actions, ship verified release packages + Python `dbos` worker over SSH, isolate `/opt/exoflow/` from `/opt/exonovel/` within explicit `2 GB` cgroup/`zram` memory guardrails, and automate `exoflow.exosystems.net` DNS via Tencent `oc-worker`.
 
 ## Decision Outcome
 
-Chosen option: **Option 2 (GitHub Actions Immutable Artifact Deploy + Isolated `/opt/exoflow/` Host Stack & Automated DNSPod)**, because building on GitHub runners avoids CPU/RAM spikes on the shared production Lighthouse instance and keeps `exonovel` completely undisturbed.
+Chosen option: **Option 2 (GitHub Actions Immutable Artifact Deploy + Isolated `/opt/exoflow/` Host Stack, Python DBOS Worker & Automated DNSPod)**, because building on GitHub runners avoids CPU/RAM spikes on the `2 GB` instance shared permanently with `exonovel` and keeps the Python DBOS runtime unified from local `/console` through production.
 
 ### Architectural Design
 
-1. **Host Isolation on `43.157.89.31`**:
-   * Application root: `/opt/exoflow/` (binary, WASM `site/`, `docs/`, `dbos-sidecar/`, `/opt/exoflow/env` `0600`).
+1. **Host Isolation & `2 GB` Memory Envelope on `43.157.89.31`**:
+   * Application root: `/opt/exoflow/` (Rust binary, WASM `site/`, `docs/`, Python `dbos` worker + venv, `/opt/exoflow/env` `0600`).
    * Persistent data root: `/var/lib/exoflow/` (`exonous.db`, `endonous.db`, per-project MCP index directories, isolated droid git worktrees).
-   * Coordinated systemd units:
-     * `exoflow-server.service` (Leptos SSR + Axum API on dedicated localhost port, e.g., `127.0.0.1:3002`, distinct from `exonovel`'s `3001`)
-     * `exoflow-dbos.service` (DBOS Node/TS sidecar on dedicated localhost port, e.g., `127.0.0.1:3003`)
+   * Coordinated systemd units with explicit `MemoryHigh`/`MemoryMax` cgroup caps and host `zram`/swap safety net:
+     * `exoflow-server.service` (Leptos SSR + Axum API on `127.0.0.1:3002`, distinct from `exonovel`'s `3001`; compact static target)
+     * `exoflow-dbos.service` (Python `dbos` + `psycopg[binary]` durable workflow worker on `127.0.0.1:3003`, unified with `ADR-003` & `ADR-008`)
      * `exoflow-iroh-relay.service` (Self-hosted `iroh-relay` bridged over TLS reverse proxy + required QUIC/STUN firewall ports)
-     * Supervised external MCP units/runners (`LadybugDB`, `codebase-memory-mcp`)
+     * Supervised external MCP units/runners (`LadybugDB` with `LADYBUG_MAX_OPEN_DBS=3` / `LADYBUG_IDLE_UNLOAD_SEC=900` per `ADR-003`, `codebase-memory-mcp`, and lazy-loaded optional System-1 ONNX scorer per `ADR-004`)
    * Reverse proxy vhost for `exoflow.exosystems.net` (HTTPS TLS + WebSocket/SSE pass-through + `iroh-relay` routing), never altering `exonovel`'s existing vhost or systemd configuration.
 2. **DNS & Cloud Automation (`oc-worker`)**:
    * Use Tencent Cloud `oc-worker` API credentials (`TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY` with DNSPod + Lighthouse permissions) to create/verify the `A` record for `exoflow.exosystems.net` → `43.157.89.31` and open required `iroh-relay` firewall ports.
 3. **GitHub Actions Pipeline (`.github/workflows/deploy.yml` & `.github/dependabot.yml`)**:
-   * Runs `cargo check -p exoflow-server --all-targets --features ssr`, `cargo check -p exoflow-frontend --target wasm32-unknown-unknown --features hydrate`, `cargo test`, `cargo leptos build --release`, and packages artifacts + DBOS sidecar.
+   * Runs `cargo check -p exoflow-server --all-targets --features ssr`, `cargo check -p exoflow-frontend --target wasm32-unknown-unknown --features hydrate`, `cargo test`, `cargo leptos build --release`, validates Python `dbos` worker syntax (`py_compile`), and packages immutable release artifacts.
    * Deploys to `/opt/exoflow/` over SSH (`DEPLOY_HOST`, `DEPLOY_KEY`, `root`), runs `/api/health` SHA parity checks (`gitSha == github.sha`), and publishes failure diagnostics to GitHub Check Runs (`checks: write`).
    * Dependabot scoped to `versioning-strategy: "lockfile-only"` weekly for installed `Cargo.lock` and GitHub Actions (plus `cleanup-dependabot.yml` on closed PRs), leaving external/uninstalled tooling discovery to ExoFlow's Stack Scanner.
 4. **AI Studio Live Preview Switch**:
@@ -59,13 +60,13 @@ Chosen option: **Option 2 (GitHub Actions Immutable Artifact Deploy + Isolated `
 
 ### Consequences
 
-* Good, because `exonovel` experiences zero port, directory, or build-CPU interference on the shared server.
-* Good, because rollbacks and SHA-verified deployments remain deterministic and reproducible from GitHub Actions.
-* Bad, because adding an `iroh-relay` and DBOS sidecar requires opening explicit firewall/vhost routes alongside standard HTTPS during initial provisioning.
+* Good, because `exonovel` experiences zero port, directory, or build-CPU interference on the shared `2 GB` server while transient `ExoFactory` load does not distort permanent sizing.
+* Good, because rollbacks and SHA-verified deployments remain deterministic and reproducible from GitHub Actions, and production runs the exact same Python `dbos` runtime as `ADR-008`.
+* Bad, because adding an `iroh-relay`, Python `dbos` worker, and MCP runners on a `2 GB` RAM host alongside `exonovel` requires strict systemd cgroup memory bounds, idle eviction, and `zram`/swap discipline.
 
 ### Confirmation
 
-* Verified by Tencent DNSPod API returning the live `exoflow.exosystems.net` record, `exoflow-server` + `exoflow-dbos` + `exoflow-iroh-relay` active in `systemd`, `https://exoflow.exosystems.net/api/health` matching `github.sha`, `exonovel` remaining healthy on `127.0.0.1:3001`, and AI Studio port `3000` proxying `exoflow.exosystems.net` cleanly.
+* Verified by Tencent DNSPod API returning the live `exoflow.exosystems.net` record, `exoflow-server` + `exoflow-dbos` + `exoflow-iroh-relay` active in `systemd` under configured `MemoryHigh`/`MemoryMax` caps + `zram`, `https://exoflow.exosystems.net/api/health` matching `github.sha`, `exonovel` remaining healthy on `127.0.0.1:3001`, and AI Studio port `3000` proxying `exoflow.exosystems.net` cleanly.
 
 ## Pros and Cons of the Options
 

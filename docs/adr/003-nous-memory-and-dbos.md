@@ -31,31 +31,34 @@ Cole Medin's 2nd Brain workflows supply coding agents with structured context to
 ## Considered Options
 
 * **Option 1: Pure Rust custom workflow tables + embedded memory libraries + simultaneous dual-write** — Re-implement DBOS semantics natively in Rust and mirror every write into both brains simultaneously.
-* **Option 2: DBOS Sidecar + External MCPs + Exclusive `EndoNous` / `ExoNous` Toggle** — Run `@dbos-inc/dbos-sdk` as a coordinated sidecar against Neon PostgreSQL, attach `LadybugDB` and `codebase-memory-mcp` over MCP, and switch exclusively between `EndoNous` or `ExoNous` per read/write action.
+* **Option 2: Python DBOS Service + External MCPs + Exclusive `EndoNous` / `ExoNous` Toggle** — Run the official Python `dbos` SDK (`dbos` + `psycopg[binary]` + `sqlite3`) against an isolated `exoflow` Neon PostgreSQL database (with SQLite WAL fallback), attach `LadybugDB` and `codebase-memory-mcp` over MCP, and switch exclusively between `EndoNous` or `ExoNous` per read/write action.
 
 ## Decision Outcome
 
-Chosen option: **Option 2 (DBOS Sidecar + External MCPs + Exclusive `EndoNous` / `ExoNous` Toggle)**, because it eliminates dual-write conflict complexity, keeps full DBOS SDK durability, and isolates memory servers cleanly for independent upgrades.
+Chosen option: **Option 2 (Python DBOS Service + External MCPs + Exclusive `EndoNous` / `ExoNous` Toggle)**, because it eliminates dual-write conflict complexity, keeps full DBOS SDK durability across Postgres and SQLite WAL, and isolates memory servers cleanly for independent upgrades.
 
 ### Architectural Design
 
-1. **Exclusive `EndoNous` vs. `ExoNous` Switching**:
+1. **Exclusive `EndoNous` vs. `ExoNous` Switching & Capability Boundaries**:
    * Every project workspace and droid session exposes distinct **Read Target** (`EndoNous` or `ExoNous`) and **Write Target** (`EndoNous` or `ExoNous`) selectors.
    * Users never write to both brains simultaneously; each write targets strictly the active selected store (`endonous.db` or `exonous.db`).
    * Content entered by developers is stored as authored without automatic redaction/sanitization, while runtime API keys and OAuth tokens are handled strictly through environment/vault code paths.
-2. **DBOS Sidecar (`exoflow-dbos`)**:
-   * Runs `@dbos-inc/dbos-sdk` as a localhost sidecar service on `exoflow.exosystems.net` sharing Neon PostgreSQL (`DATABASE_URL_UNPOOLED`) with the Rust/Axum server.
-   * Replaces static `SESSION.md` files with durable DBOS workflow histories (`dbos.*` + `exoflow.session_events`) capturing a human-readable blow-by-blow log of every droid step, prompt dispatch, tool call, model/key selection, fallback rotation, error, and outcome—inspectable in full detail in the UI.
+   * Encrypted `EndoNous` sync slices use `meadowcap` capabilities + blind-index metadata tokens (`ADR-002`) when held at rest on `exoflow.exosystems.net`, whereas full semantic/AST indexing (`LadybugDB` / `codebase-memory-mcp`) executes strictly inside the user-authorized execution context (Instance or Local CLI) for the selected brain.
+2. **Dual-Engine Python `dbos` Service (`exoflow-dbos`)**:
+   * Runs the official Python `dbos` SDK (`dbos` + `psycopg[binary]` + `sqlite3`) inside a shared localhost Python service on `exoflow.exosystems.net` (fitting comfortably within the `2 GB` host memory envelope without adding a separate Node DBOS daemon), connected to an isolated **`exoflow`** Neon PostgreSQL database (`DATABASE_URL_UNPOOLED` / `NEON_API_KEY`).
+   * Supports seamless failover to durable local SQLite WAL + FTS5 when disconnected (aligning directly with `ADR-002` Option A offline local execution and `ADR-008`).
+   * Replaces static `SESSION.md` files with durable DBOS workflow histories (`dbos.*` + `session_events`) capturing a human-readable blow-by-blow log of every droid step, prompt dispatch, tool call, model/key selection, fallback rotation, error, and outcome—inspectable in full detail in the UI.
    * Persists `AGENTS.md` agent guidelines and workspace instructions directly in Neon PostgreSQL per project/team so droids and human collaborators share an authoritative, versioned source.
-3. **External MCP Integrations (`LadybugDB` & `codebase-memory-mcp`)**:
+3. **External MCP Integrations (`LadybugDB` & `codebase-memory-mcp`) with LRU Unloading**:
    * `LadybugDB` (knowledge/ADR/decision graph) and `codebase-memory-mcp` (AST symbol/call-graph index) run as external MCP processes invoked by droids on `exoflow.exosystems.net` (or locally when Local Execution is enabled).
    * Each registered ExoFlow project maintains its own dedicated index directory on disk (e.g., `/var/lib/exoflow/indexes/<project_id>/`) so project symbol graphs never collide.
+   * `LadybugDB` manages active database handles with an LRU cap (`LADYBUG_MAX_OPEN_DBS=3`) and automatic idle eviction (`LADYBUG_IDLE_UNLOAD_SEC=900`) to preserve host RAM across multiple simultaneous projects.
 
 ### Consequences
 
-* Good, because DBOS crash recovery, step memoization, and queues match upstream DBOS behavior without re-engineering durable execution primitives in Rust.
-* Good, because single-target switching removes split-brain write conflicts between personal and shared memory.
-* Bad, because `exoflow.exosystems.net` operates a Node/TS DBOS sidecar process alongside the Rust binary, requiring coordinated systemd supervision and localhost health checks.
+* Good, because Python `dbos` matches upstream DBOS workflow durability across both Neon PostgreSQL and local SQLite WAL while sharing one lean Python runtime with `LadybugDB` on the `2 GB` production host.
+* Good, because single-target switching removes split-brain write conflicts between personal and shared memory, and LRU handle eviction keeps multi-project memory predictable.
+* Bad, because multi-process supervision on the host and local IPC serialization between Rust and Python DBOS/MCP services must be coordinated cleanly.
 
 ### Confirmation
 
@@ -67,6 +70,6 @@ Chosen option: **Option 2 (DBOS Sidecar + External MCPs + Exclusive `EndoNous` /
 * Good, because everything compiles into a single Rust binary.
 * Bad, because custom workflow durability risks diverging from DBOS recovery guarantees and simultaneous dual-writes create complex merge/privacy conflicts.
 
-### Option 2: DBOS Sidecar + External MCPs + Exclusive `EndoNous` / `ExoNous` Toggle
-* Good, because DBOS durability, external MCP upgrades, and explicit brain switching remain clean and modular.
+### Option 2: Python DBOS Service + External MCPs + Exclusive `EndoNous` / `ExoNous` Toggle
+* Good, because DBOS durability across Postgres and SQLite WAL, external MCP upgrades, and explicit brain switching remain clean and modular.
 * Bad, because multi-process supervision on the host and local IPC serialization between Rust and DBOS/MCPs must be managed cleanly.

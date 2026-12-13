@@ -43,9 +43,10 @@ Chosen option: **Option 2 (Leptos WASM + Self-Hosted `iroh-relay` & `willow25` S
 1. **Repository & Ownership**:
    * Canonical repository: `https://github.com/exosystemsnet/exoflow` under primary account `exosystemsnet@gmail.com`.
    * Idiomatic Rust workspace layout (`crates/app`, `crates/frontend`, `crates/server`, `crates/cli`) with shared domain models and strict `ssr` / `hydrate` feature parity.
-2. **Identity (`did:peer:4`) & P2P Sync (`iroh` + `willow25` + `meadowcap`)**:
+2. **Identity (`did:peer:4`), P2P Sync (`iroh` + `willow25`) & Meadowcap Blind Indexing**:
    * Users authenticate into a `did:peer:4` cryptographic identity (short-form SHA-256 hash + long-form multikey genesis document with Ed25519 signing and X25519 key agreement).
    * `exoflow.exosystems.net` runs a self-hosted `iroh-relay` (bridging browser WASM peers over HTTPS/WebSocket with end-to-end encryption) plus always-on Willow25 peers for **`exonous.db`** (shared hub store) and **`endonous.db`** (user-partitioned subspaces governed by `meadowcap` capabilities).
+   * **Meadowcap Blind Indexing & Ephemeral Capability Leases**: Encrypted `EndoNous` entries stored on `exoflow.exosystems.net` attach capability-scoped metadata and keyed blind-index path/tag tokens (`namespace`, `subspace`, blinded path prefix, `timestamp_us`, `payload_digest`), allowing the instance to index, match, and reconcile slices blindly without holding decryption keys—while enabling time-bounded, path-scoped **least-privilege leases** (e.g., granting a temporary droid or collaborator access strictly to `/workflows/<id>/*` until expiry) without exposing the rest of `EndoNous`.
    * In the browser, Leptos WASM runs an `iroh` client peer (`default-features = false` for `wasm32-unknown-unknown`) storing the local `EndoNous` replica in browser OPFS/IndexedDB and syncing automatically to `exoflow.exosystems.net` so clearing browser data or switching machines restores `EndoNous` upon `did:peer:4` sign-in.
 3. **Per-Project Execution Mode Toggle (`Instance` vs. `Local CLI`)**:
    * **Online / Instance Execution (Default)**: Droids execute directly on `exoflow.exosystems.net`. If the developer runs the native ExoFlow CLI on their workstation, the CLI operates as a passive `iroh` + `willow25` peer keeping their on-disk `endonous.db` file synced.

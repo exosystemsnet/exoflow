@@ -42,4 +42,22 @@
 ### 4. Milestone Timeline
 * **`85d4ccee`:** Accepted `ADR-000` & `ADR-001`; implemented `server.js` Option 1C bridge with SHA-256-verified `opencode v2.5.1` auto-bootstrap, NVIDIA NIM key/model fallback, and separated `/internal/git/sync` push to `exosystemsnet/exoflow`.
 * **`9d2cfe35`:** Drafted, audited via `opencode/hy4-flash-free`, and pushed proposed foundational ADRs `002`–`007` to `exosystemsnet/exoflow`.
-* **Pending Owner Review:** Proposed ADRs `002`–`007` and `008` awaiting owner review and approval in `docs/adr/`.
+* **`8201b640`:** Added `docs/session.md` and proposed `ADR-008` (DBOS Session Timeline) comparing `ExoNovel` vs. `Excalidraw-rs` ahead of compaction.
+* **Pending Owner Review:** Proposed ADRs `002`–`008` (updated with folded improvements) awaiting owner review and approval in `docs/adr/`.
+
+---
+
+## 2026-12-12 (Continued) — Upstream ADR Audit, Host Capacity Clarification & Meadowcap Blind Indexing
+
+### 5. Findings from `exonomyapp/exonovel` & `adamosophy/Excalidraw-rs` ADRs
+* **`ExoFactory` Retiring (Permanent Host Load Clarification):** Owner clarified that `ExoFactory` (`Excalidraw-rs`) is a temporary exploratory project that will retire once ExoFlow is operational. Permanent capacity planning for `43.157.89.31` (`2 GB` RAM Lighthouse host) counts **`exonovel` + `exoflow` only**, managed with `zram`/swap and systemd `MemoryHigh`/`MemoryMax` cgroup caps (`ADR-007`).
+* **Unified DBOS Stack:** Replaced mixed Node/TS vs. Python DBOS references with one unified **Python `dbos` + `psycopg[binary]` + `sqlite3` WAL** runtime across `ADR-003` (memory), `ADR-007` (`exoflow-dbos.service`), and `ADR-008` (`/console` Session Timeline).
+* **Folded Operational Safeguards (Scoped Strictly to ExoFlow's Goals):**
+  * `ADR-002`: Added **Option A** offline SQLite checkpoint queue for workstation Local CLI runs + **Meadowcap blind indexing & ephemeral capability leases**.
+  * `ADR-003`: Enforced exclusive `EndoNous` OR `ExoNous` target switching (no dual-write, no forced sanitization), `LadybugDB` LRU idle eviction (`LADYBUG_MAX_OPEN_DBS=3`, `LADYBUG_IDLE_UNLOAD_SEC=900`), and per-project isolated `codebase-memory-mcp` index paths.
+  * `ADR-004`: Added `models.dev/api.json` deprecation/zero-cost cross-check, explicit `XDG_CONFIG_HOME`/`OPENCODE_CONFIG_DIR`/`OPENCODE_CONFIG` propagation, and optional lazy-loaded System-1 ONNX decision tier (`DECISION_LAZY_LOAD=1`, `DECISION_IDLE_UNLOAD_SEC=300`).
+  * `ADR-006`: Added Independent-Verifier clean-checkout pass (`PASS | ESCALATE_TIER | BLOCK_AND_ESCALATE`) and DB-persisted UI preferences with per-user SSE projection and zero pre-auth UI flash.
+
+### 6. Meadowcap Blind Indexing Role
+* **What Meadowcap Unlocks Without SQL Decryption:** `willow25` + `meadowcap` lets `exoflow.exosystems.net` match, index, and replicate encrypted `EndoNous` slices using capability-scoped metadata and keyed blind-index path/tag tokens (`namespace`, `subspace`, blinded path prefix, `timestamp_us`, `payload_digest`) without holding plaintext decryption keys—enabling time-bounded, path-scoped **ephemeral capability leases** (e.g., granting a temporary droid or collaborator read/write access solely to `/workflows/<id>/*` until expiry) that plain SQL ACLs cannot enforce end-to-end.
+* **Boundary vs. Semantic Indexing:** Rich semantic/AST/graph indexing (`ExoNous`, `LadybugDB`, `codebase-memory-mcp`) still requires plaintext inside an authorized execution context; Meadowcap complements rather than replaces semantic indexing by protecting private/blinded `EndoNous` replication and least-privilege delegation.
