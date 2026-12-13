@@ -125,10 +125,60 @@ fs.writeFileSync(INTERNAL_TOKEN_PATH, INTERNAL_TOKEN, { mode: 0o600 });
 const UPSTREAM_URL = (process.env.EXOFLOW_UPSTREAM_URL || 'https://exoflow.exosystems.net').replace(/\/+$/, '');
 const PROXY_ENABLED = process.env.EXOFLOW_PROXY_ENABLED === '1';
 
+const CATALOG_DAILY_TTL_MS = 24 * 60 * 60 * 1000;
+const KEY_SEAL_PATH = path.join(process.env.EXOFLOW_DBOS_DIR || '/tmp/exoflow-dbos', '.key_seal');
+
 let openCodeInstallPromise = null;
 let catalogCache = null;
 let catalogRefreshPromise = null;
+let dailyCatalogTimer = null;
 let dbosReady = false;
+
+function getSealKeyBuffer() {
+  const envSeal = (process.env.EXOFLOW_KEY_SEAL || '').trim();
+  if (envSeal) {
+    return crypto.createHash('sha256').update(envSeal).digest();
+  }
+  const sealDir = path.dirname(KEY_SEAL_PATH);
+  fs.mkdirSync(sealDir, { recursive: true, mode: 0o700 });
+  if (fs.existsSync(KEY_SEAL_PATH)) {
+    const existing = fs.readFileSync(KEY_SEAL_PATH, 'utf8').trim();
+    if (existing.length >= 32) {
+      return crypto.createHash('sha256').update(existing).digest();
+    }
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  fs.writeFileSync(KEY_SEAL_PATH, generated, { mode: 0o600 });
+  return crypto.createHash('sha256').update(generated).digest();
+}
+
+function sealApiKey(plainText) {
+  const key = getSealKeyBuffer();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(String(plainText), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function unsealApiKey(sealed) {
+  const parts = String(sealed || '').split(':');
+  if (parts.length !== 4 || parts[0] !== 'v1') {
+    throw new Error('Malformed encrypted key payload');
+  }
+  const [, ivHex, tagHex, dataHex] = parts;
+  const decipher = crypto.createDecipheriv('aes-256-gcm', getSealKeyBuffer(), Buffer.from(ivHex, 'hex'));
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  const plain = Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]);
+  return plain.toString('utf8');
+}
+
+function maskApiKey(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '****';
+  if (s.length <= 10) return `${s.slice(0, 2)}****${s.slice(-2)}`;
+  return `${s.slice(0, 6)}...${s.slice(-4)}`;
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -170,7 +220,7 @@ function parseKeyList(raw) {
     .filter(Boolean);
 }
 
-function collectKeyPool(prefix) {
+function collectEnvKeyPool(prefix) {
   const entries = [];
   const primary = parseKeyList(process.env[prefix]);
   for (const val of primary) {
@@ -196,15 +246,65 @@ function collectKeyPool(prefix) {
   for (const item of entries) {
     if (!item.value || seen.has(item.value)) continue;
     seen.add(item.value);
+    const provider = prefix.toLowerCase().replace(/_api_key$/, '');
     pool.push({
-      slot: `${prefix.toLowerCase().replace(/_api_key$/, '')}_${seq}`,
+      slot: `${provider}_${seq}`,
+      slotLabel: item.envName,
       envName: item.envName,
+      source: 'env',
+      enabled: true,
       key: item.value,
       fingerprint: crypto.createHash('sha256').update(item.value).digest('hex').slice(0, 8),
+      maskedPreview: maskApiKey(item.value),
     });
     seq += 1;
   }
   return pool;
+}
+
+async function resolveCombinedKeyPool(provider, { enabledOnly = false } = {}) {
+  const prefix = provider === 'nvidia' ? 'NVIDIA_API_KEY' : 'OPENCODE_API_KEY';
+  const envPool = collectEnvKeyPool(prefix);
+  let storedRows = [];
+  try {
+    const res = await dbosClient.request('GET', '/keys/pool');
+    storedRows = Array.isArray(res?.slots) ? res.slots.filter((s) => s.provider === provider) : [];
+  } catch {
+    storedRows = [];
+  }
+
+  const overrideBySlot = new Map(storedRows.filter((s) => s.source === 'env').map((s) => [s.slot_id, s]));
+  const combined = envPool.map((item) => {
+    const ov = overrideBySlot.get(item.slot);
+    return {
+      ...item,
+      enabled: ov ? Boolean(ov.enabled) : true,
+    };
+  });
+
+  const seenKeys = new Set(combined.map((k) => k.key));
+  for (const row of storedRows.filter((s) => s.source === 'managed')) {
+    let rawKey = '';
+    try {
+      rawKey = row.encrypted_key ? unsealApiKey(row.encrypted_key) : '';
+    } catch {
+      rawKey = '';
+    }
+    if (!rawKey || seenKeys.has(rawKey)) continue;
+    seenKeys.add(rawKey);
+    combined.push({
+      slot: row.slot_id,
+      slotLabel: row.slot_label || row.slot_id,
+      envName: 'managed',
+      source: 'managed',
+      enabled: Boolean(row.enabled),
+      key: rawKey,
+      fingerprint: row.fingerprint || crypto.createHash('sha256').update(rawKey).digest('hex').slice(0, 8),
+      maskedPreview: row.masked_preview || maskApiKey(rawKey),
+    });
+  }
+
+  return enabledOnly ? combined.filter((k) => k.enabled) : combined;
 }
 
 function readCooldowns() {
@@ -627,8 +727,12 @@ async function probeOpenCodeCatalogForKey(bin, keyEntry, freeRegistry) {
     return {
       ok: true,
       slot: keyEntry.slot,
+      slotLabel: keyEntry.slotLabel || keyEntry.envName,
       envName: keyEntry.envName,
+      source: keyEntry.source || 'env',
+      enabled: keyEntry.enabled !== false,
       fingerprint: keyEntry.fingerprint,
+      maskedPreview: keyEntry.maskedPreview || '',
       freeModels: sortByPreference(freeIds, PREFERRED_OPENCODE_ORDER),
       checkedAt: new Date().toISOString(),
     };
@@ -636,8 +740,12 @@ async function probeOpenCodeCatalogForKey(bin, keyEntry, freeRegistry) {
     return {
       ok: false,
       slot: keyEntry.slot,
+      slotLabel: keyEntry.slotLabel || keyEntry.envName,
       envName: keyEntry.envName,
+      source: keyEntry.source || 'env',
+      enabled: keyEntry.enabled !== false,
       fingerprint: keyEntry.fingerprint,
+      maskedPreview: keyEntry.maskedPreview || '',
       error: err.message,
       freeModels: [],
       checkedAt: new Date().toISOString(),
@@ -660,8 +768,12 @@ async function probeNvidiaCatalogForKey(keyEntry) {
     return {
       ok: true,
       slot: keyEntry.slot,
+      slotLabel: keyEntry.slotLabel || keyEntry.envName,
       envName: keyEntry.envName,
+      source: keyEntry.source || 'env',
+      enabled: keyEntry.enabled !== false,
       fingerprint: keyEntry.fingerprint,
+      maskedPreview: keyEntry.maskedPreview || '',
       chatModels: sortByPreference(chatIds, PREFERRED_NVIDIA_ORDER),
       totalRawModels: rawIds.length,
       checkedAt: new Date().toISOString(),
@@ -670,8 +782,12 @@ async function probeNvidiaCatalogForKey(keyEntry) {
     return {
       ok: false,
       slot: keyEntry.slot,
+      slotLabel: keyEntry.slotLabel || keyEntry.envName,
       envName: keyEntry.envName,
+      source: keyEntry.source || 'env',
+      enabled: keyEntry.enabled !== false,
       fingerprint: keyEntry.fingerprint,
+      maskedPreview: keyEntry.maskedPreview || '',
       error: err.message,
       chatModels: [],
       totalRawModels: 0,
@@ -682,8 +798,20 @@ async function probeNvidiaCatalogForKey(keyEntry) {
 
 async function listOpenCodeModels({ force = false } = {}) {
   const now = Date.now();
-  if (!force && catalogCache && now - catalogCache.fetchedAtMs < 300_000) {
+  if (!force && catalogCache && now - catalogCache.fetchedAtMs < CATALOG_DAILY_TTL_MS) {
     return catalogCache.payload;
+  }
+  if (!force && fs.existsSync(CATALOG_CACHE_PATH) && !catalogCache) {
+    try {
+      const diskPayload = JSON.parse(fs.readFileSync(CATALOG_CACHE_PATH, 'utf8'));
+      const refreshedAtMs = Date.parse(diskPayload?.refreshedAt || '');
+      if (diskPayload?.ok && Number.isFinite(refreshedAtMs) && now - refreshedAtMs < CATALOG_DAILY_TTL_MS) {
+        catalogCache = { fetchedAtMs: refreshedAtMs, payload: diskPayload };
+        return diskPayload;
+      }
+    } catch {
+      // Fall through to fresh probe
+    }
   }
   if (!force && catalogRefreshPromise) {
     return catalogRefreshPromise;
@@ -691,16 +819,54 @@ async function listOpenCodeModels({ force = false } = {}) {
 
   catalogRefreshPromise = (async () => {
     const bin = await ensureOpenCodeInstalled();
-    const opencodeKeys = collectKeyPool('OPENCODE_API_KEY');
-    const nvidiaKeys = collectKeyPool('NVIDIA_API_KEY');
+    const allOpenCodeKeys = await resolveCombinedKeyPool('opencode', { enabledOnly: false });
+    const allNvidiaKeys = await resolveCombinedKeyPool('nvidia', { enabledOnly: false });
     const { opencodeFree, nvidiaMeta } = await fetchModelsDevRegistry();
 
+    const probeOpenCodeItem = async (k) => {
+      if (k.enabled === false) {
+        return {
+          ok: true,
+          slot: k.slot,
+          slotLabel: k.slotLabel || k.envName,
+          envName: k.envName,
+          source: k.source || 'env',
+          enabled: false,
+          fingerprint: k.fingerprint,
+          maskedPreview: k.maskedPreview || '',
+          freeModels: [],
+          checkedAt: new Date().toISOString(),
+        };
+      }
+      return probeOpenCodeCatalogForKey(bin, k, opencodeFree);
+    };
+
+    const probeNvidiaItem = async (k) => {
+      if (k.enabled === false) {
+        return {
+          ok: true,
+          slot: k.slot,
+          slotLabel: k.slotLabel || k.envName,
+          envName: k.envName,
+          source: k.source || 'env',
+          enabled: false,
+          fingerprint: k.fingerprint,
+          maskedPreview: k.maskedPreview || '',
+          chatModels: [],
+          totalRawModels: 0,
+          checkedAt: new Date().toISOString(),
+        };
+      }
+      return probeNvidiaCatalogForKey(k);
+    };
+
     const opencodeProbes = await Promise.all(
-      (opencodeKeys.length ? opencodeKeys : [{ slot: 'opencode_anon', envName: 'NONE', key: '', fingerprint: 'none' }]).map(
-        (k) => probeOpenCodeCatalogForKey(bin, k, opencodeFree)
-      )
+      (allOpenCodeKeys.length
+        ? allOpenCodeKeys
+        : [{ slot: 'opencode_anon', slotLabel: 'anonymous', envName: 'NONE', source: 'env', enabled: true, key: '', fingerprint: 'none', maskedPreview: 'none' }]
+      ).map(probeOpenCodeItem)
     );
-    const nvidiaProbes = await Promise.all(nvidiaKeys.map((k) => probeNvidiaCatalogForKey(k)));
+    const nvidiaProbes = await Promise.all(allNvidiaKeys.map(probeNvidiaItem));
 
     const unionOpenCode = sortByPreference(
       Array.from(
@@ -740,8 +906,8 @@ async function listOpenCodeModels({ force = false } = {}) {
       ok: true,
       version: OPENCODE_VERSION,
       refreshedAt: new Date().toISOString(),
-      opencodeKeyCount: opencodeKeys.length,
-      nvidiaKeyCount: nvidiaKeys.length,
+      opencodeKeyCount: allOpenCodeKeys.filter((k) => k.enabled !== false).length,
+      nvidiaKeyCount: allNvidiaKeys.filter((k) => k.enabled !== false).length,
       opencodeKeySlots: opencodeProbes,
       nvidiaKeySlots: nvidiaProbes,
       freeOpenCodeModels: unionOpenCode,
@@ -919,8 +1085,8 @@ async function dispatchOpenCodeRun(body) {
   }
 
   const bin = await ensureOpenCodeInstalled();
-  const opencodeKeys = collectKeyPool('OPENCODE_API_KEY');
-  const nvidiaKeys = collectKeyPool('NVIDIA_API_KEY');
+  const opencodeKeys = await resolveCombinedKeyPool('opencode', { enabledOnly: true });
+  const nvidiaKeys = await resolveCombinedKeyPool('nvidia', { enabledOnly: true });
   const catalog = await listOpenCodeModels({ force: Boolean(body.refreshCatalog) });
   const freeShortWhitelist = catalog.freeOpenCodeModels.map((id) =>
     id.startsWith('opencode/') ? id.slice('opencode/'.length) : id
@@ -1333,19 +1499,110 @@ async function handleWorkbenchApi(req, res, parsedUrl) {
     sendJson(res, resData.ok ? 200 : 400, resData);
     return;
   }
-  if (urlPath === '/api/workbench/session/export-md' && req.method === 'POST') {
-    const resData = await dbosClient.request('POST', '/session/export-md', {});
-    sendJson(res, resData.ok ? 200 : 500, resData);
-    return;
-  }
   if (urlPath === '/api/workbench/telemetry' && req.method === 'GET') {
-    const force = parsedUrl.searchParams.get('refresh') === '1';
     const [catalog, telemetry, workerHealth] = await Promise.all([
-      listOpenCodeModels({ force }),
+      listOpenCodeModels({ force: false }),
       Promise.resolve(readTelemetrySummary()),
       dbosClient.request('GET', '/healthz').catch((e) => ({ ok: false, error: e.message })),
     ]);
     sendJson(res, 200, { ok: true, catalog, telemetry, workerHealth });
+    return;
+  }
+  if (urlPath === '/api/workbench/keys' && req.method === 'GET') {
+    const catalog = await listOpenCodeModels({ force: false });
+    sendJson(res, 200, {
+      ok: true,
+      slots: [...(catalog.opencodeKeySlots || []), ...(catalog.nvidiaKeySlots || [])],
+    });
+    return;
+  }
+  if (urlPath === '/api/workbench/keys' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const provider = String(body.provider || '').trim().toLowerCase();
+    const slotLabel = String(body.slot_label || '').trim();
+    const apiKey = String(body.api_key || '').trim();
+    if (!['opencode', 'nvidia'].includes(provider)) {
+      sendJson(res, 400, { ok: false, error: "Provider must be 'opencode' or 'nvidia'." });
+      return;
+    }
+    if (!slotLabel || slotLabel.length > 64) {
+      sendJson(res, 400, { ok: false, error: 'Slot label (1–64 characters) is required.' });
+      return;
+    }
+    if (apiKey.length < 8) {
+      sendJson(res, 400, { ok: false, error: 'Valid API key is required.' });
+      return;
+    }
+    const fingerprint = crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 8);
+    const slug = slotLabel
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 24);
+    const slotId = `${provider}_${slug || 'key'}_${fingerprint.slice(0, 4)}`;
+    const encryptedKey = sealApiKey(apiKey);
+    const maskedPreview = maskApiKey(apiKey);
+    const resData = await dbosClient.request('POST', '/keys/upsert', {
+      slot_id: slotId,
+      provider,
+      slot_label: slotLabel,
+      encrypted_key: encryptedKey,
+      fingerprint,
+      masked_preview: maskedPreview,
+      source: 'managed',
+      enabled: true,
+    });
+    if (resData.ok) {
+      catalogCache = null;
+      await listOpenCodeModels({ force: true }).catch(() => {});
+    }
+    sendJson(res, resData.ok ? 201 : 400, { ...resData, masked_preview: maskedPreview, fingerprint });
+    return;
+  }
+  if (urlPath.startsWith('/api/workbench/keys/') && req.method === 'PATCH') {
+    const slotId = decodeURIComponent(urlPath.slice('/api/workbench/keys/'.length));
+    const body = await readJsonBody(req);
+    if (body.action === 'clear_cooldown') {
+      const cooldowns = readCooldowns();
+      let cleared = 0;
+      for (const k of Object.keys(cooldowns)) {
+        if (cooldowns[k]?.keySlot === slotId) {
+          delete cooldowns[k];
+          cleared += 1;
+        }
+      }
+      writeCooldowns(cooldowns);
+      sendJson(res, 200, { ok: true, slot_id: slotId, cleared });
+      return;
+    }
+    const resData = await dbosClient.request('POST', '/keys/state', {
+      slot_id: slotId,
+      enabled: Boolean(body.enabled),
+      provider: body.provider,
+      slot_label: body.slot_label,
+      fingerprint: body.fingerprint,
+      masked_preview: body.masked_preview,
+    });
+    if (resData.ok) {
+      catalogCache = null;
+      await listOpenCodeModels({ force: true }).catch(() => {});
+    }
+    sendJson(res, resData.ok ? 200 : 400, resData);
+    return;
+  }
+  if (urlPath.startsWith('/api/workbench/keys/') && req.method === 'DELETE') {
+    const slotId = decodeURIComponent(urlPath.slice('/api/workbench/keys/'.length));
+    const resData = await dbosClient.request('POST', '/keys/delete', { slot_id: slotId });
+    if (resData.ok) {
+      const cooldowns = readCooldowns();
+      for (const k of Object.keys(cooldowns)) {
+        if (cooldowns[k]?.keySlot === slotId) delete cooldowns[k];
+      }
+      writeCooldowns(cooldowns);
+      catalogCache = null;
+      await listOpenCodeModels({ force: true }).catch(() => {});
+    }
+    sendJson(res, resData.ok ? 200 : 400, resData);
     return;
   }
   if (urlPath === '/api/workbench/prefs' && req.method === 'GET') {
@@ -1356,12 +1613,6 @@ async function handleWorkbenchApi(req, res, parsedUrl) {
   if (urlPath === '/api/workbench/prefs' && req.method === 'PATCH') {
     const body = await readJsonBody(req);
     const resData = await dbosClient.request('POST', '/prefs', { actor: session.actor, prefs: body.prefs || {} });
-    sendJson(res, 200, resData);
-    return;
-  }
-  if (urlPath === '/api/workbench/git/sync' && req.method === 'POST') {
-    const body = await readJsonBody(req);
-    const resData = await syncRepoToGitHub({ ...body, actor: session.actor });
     sendJson(res, 200, resData);
     return;
   }
@@ -1460,6 +1711,19 @@ const server = http.createServer(async (req, res) => {
   serveWorkbenchStatic(res, urlPath);
 });
 
+function scheduleDailyCatalogSync() {
+  if (dailyCatalogTimer) clearInterval(dailyCatalogTimer);
+  listOpenCodeModels({ force: false }).catch((err) => {
+    console.error(`Initial model catalog sync skipped: ${err.message}`);
+  });
+  dailyCatalogTimer = setInterval(() => {
+    listOpenCodeModels({ force: true }).catch((err) => {
+      console.error(`Daily model catalog sync error: ${err.message}`);
+    });
+  }, CATALOG_DAILY_TTL_MS);
+  dailyCatalogTimer.unref();
+}
+
 server.listen(PORT, HOST, () => {
   console.log(`ExoFlow container bridge listening on http://${HOST}:${PORT}`);
   ensureOpenCodeInstalled().catch((err) => {
@@ -1469,6 +1733,7 @@ server.listen(PORT, HOST, () => {
     .ensureWorkerRunning()
     .then(() => {
       dbosReady = true;
+      scheduleDailyCatalogSync();
     })
     .catch((err) => {
       console.error(`DBOS worker bootstrap error: ${err.message}`);
@@ -1476,6 +1741,7 @@ server.listen(PORT, HOST, () => {
 });
 
 function handleShutdown() {
+  if (dailyCatalogTimer) clearInterval(dailyCatalogTimer);
   dbosClient.shutdown();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 2000).unref();

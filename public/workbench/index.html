@@ -113,15 +113,6 @@
             <span>Model Telemetry</span>
           </button>
         </nav>
-
-        <div class="topbar-actions">
-          <button id="btn-global-git-sync" type="button" class="btn btn-primary">
-            Sync Git
-          </button>
-          <button id="btn-logout" type="button" class="btn btn-ghost">
-            Lock
-          </button>
-        </div>
       </header>
 
       <div id="toast-bar" class="toast-bar hidden" role="status" aria-live="polite"></div>
@@ -129,7 +120,7 @@
       <main class="workspace-main">
         <!-- TAB 1: ADRs & Docs Workbench -->
         <section id="view-adrs" class="tab-panel">
-          <div class="workbench-grid">
+          <div id="workbench-grid" class="workbench-grid">
             <aside class="doc-sidebar" aria-label="ADR and Session Document Tree">
               <div class="sidebar-controls">
                 <div class="input-with-icon">
@@ -157,8 +148,17 @@
               <ul id="adr-tree-list" class="doc-tree"></ul>
             </aside>
 
+            <div
+              id="sidebar-resizer"
+              class="sidebar-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize document index sidebar"
+              tabindex="0"
+            ></div>
+
             <div class="doc-canvas">
-              <div id="doc-empty-state" class="panel-box hidden">
+              <div id="doc-empty-state" class="info-panel-static hidden">
                 <h2>Select a Document</h2>
                 <p class="muted-text">Choose an ADR or docs/session.md from the left index to inspect clauses, diffs, or trigger history.</p>
               </div>
@@ -189,13 +189,19 @@
                   <div id="clause-list" class="clause-list"></div>
 
                   <div class="section-divider"></div>
-                  <div class="subpanel">
-                    <div class="subpanel-header">
-                      <h2>Clause Trigger Audit Trail</h2>
-                      <span id="trigger-count-label" class="muted-text mono-nums"></span>
+                  <section class="info-panel" data-panel-id="adr-triggers">
+                    <div class="info-panel-header" role="button" tabindex="0" aria-expanded="true">
+                      <div class="info-panel-title-wrap">
+                        <h2 class="info-panel-title">Clause Trigger Audit Trail</h2>
+                      </div>
+                      <div class="info-panel-header-actions">
+                        <span id="trigger-count-label" class="muted-text mono-nums"></span>
+                      </div>
                     </div>
-                    <div id="trigger-events-container"></div>
-                  </div>
+                    <div class="info-panel-body">
+                      <div id="trigger-events-container"></div>
+                    </div>
+                  </section>
                 </div>
 
                 <!-- Mode: Rendered Markdown -->
@@ -230,38 +236,32 @@
 
         <!-- TAB 2: Session Stream & Read-Only SQL Workbench -->
         <section id="view-timeline" class="tab-panel hidden">
-          <div class="timeline-shell">
-            <div class="timeline-section-panel">
-              <div class="timeline-section-header">
-                <button id="btn-toggle-timeline-panel" type="button" class="timeline-collapse-trigger" aria-expanded="true">
-                  <svg class="chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <polyline points="6 9 12 15 18 9" />
-                  </svg>
-                  <svg class="timeline-accent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <div class="stack-shell">
+            <section class="info-panel" data-panel-id="session-timeline">
+              <div class="info-panel-header" role="button" tabindex="0" aria-expanded="true">
+                <div class="info-panel-title-wrap">
+                  <svg class="panel-accent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
                     <path d="M3 3v5h5" />
                     <path d="M12 7v5l4 2" />
                   </svg>
-                  <h1 class="section-heading">Session Timeline &amp; Full-Text Search</h1>
-                </button>
-
-                <div class="timeline-header-right">
-                  <span id="timeline-db-summary" class="muted-text mono-nums">Loading DBOS stream...</span>
-                  <div class="timeline-action-group">
-                    <button id="btn-toggle-record-event" type="button" class="btn btn-secondary">
-                      Record Note
-                    </button>
-                    <button id="btn-export-session-md" type="button" class="btn btn-secondary">
-                      Export docs/session.md
-                    </button>
-                  </div>
+                  <h2 class="info-panel-title">Session Timeline &amp; Full-Text Search</h2>
+                </div>
+                <div class="info-panel-header-actions">
+                  <button id="btn-toggle-record-event" type="button" class="btn btn-secondary">
+                    Record Note
+                  </button>
                 </div>
               </div>
 
-              <div id="timeline-panel-body" class="timeline-panel-body">
-                <!-- Collapsible Record Event Drawer -->
+              <div class="info-panel-body">
+                <!-- Uniform Record Note Drawer: Top row Title | Event Type | Visibility; Buttons bottom-right -->
                 <form id="record-event-form" class="inset-form hidden">
-                  <div class="form-grid-2">
+                  <div class="form-row-note-top">
+                    <div class="field-group">
+                      <label for="ev-title" class="field-label">Title</label>
+                      <input id="ev-title" type="text" class="text-input" placeholder="Concise summary of note or decision" required />
+                    </div>
                     <div class="field-group">
                       <label for="ev-type" class="field-label">Event Type</label>
                       <select id="ev-type" class="select-input">
@@ -279,11 +279,7 @@
                       </select>
                     </div>
                   </div>
-                  <div class="field-group">
-                    <label for="ev-title" class="field-label">Title</label>
-                    <input id="ev-title" type="text" class="text-input" placeholder="Concise summary of note or decision" required />
-                  </div>
-                  <div class="field-group">
+                  <div class="field-group form-row-gap">
                     <label for="ev-summary" class="field-label">Summary / Details</label>
                     <textarea id="ev-summary" class="text-input" rows="3" placeholder="Summary, architectural decisions, or implementation notes"></textarea>
                   </div>
@@ -297,9 +293,9 @@
                       <textarea id="ev-open-questions" class="text-input" rows="2" placeholder="Open questions awaiting decision (one per line)"></textarea>
                     </div>
                   </div>
-                  <div class="form-actions">
-                    <button type="submit" class="btn btn-primary">Save Event to DBOS</button>
+                  <div class="form-actions-right">
                     <button id="btn-cancel-record-event" type="button" class="btn btn-ghost">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Save Event</button>
                   </div>
                 </form>
 
@@ -354,21 +350,17 @@
                 <!-- Timeline Events Stream -->
                 <div id="timeline-events-list" class="timeline-list"></div>
               </div>
-            </div>
+            </section>
 
             <!-- Read-Only SQL Workbench -->
-            <div class="sql-workbench panel-box">
-              <div class="subpanel-header">
-                <div>
-                  <h2>Read-Only SQL Workbench</h2>
-                  <p class="muted-text">Inspect DBOS session events, ADR clauses, and trigger queues with strict SELECT / WITH enforcement.</p>
+            <section class="info-panel" data-panel-id="sql-workbench">
+              <div class="info-panel-header" role="button" tabindex="0" aria-expanded="true">
+                <div class="info-panel-title-wrap">
+                  <h2 class="info-panel-title">Read-Only SQL Workbench</h2>
                 </div>
-                <button id="btn-toggle-sql" type="button" class="btn btn-secondary">
-                  Hide SQL Workbench
-                </button>
               </div>
 
-              <div id="sql-workbench-body">
+              <div class="info-panel-body">
                 <div class="sql-preset-row" role="group" aria-label="SQL Presets">
                   <button type="button" class="preset-btn" data-sql-preset="events">Recent Session Events</button>
                   <button type="button" class="preset-btn" data-sql-preset="adrs">ADR Documents &amp; Status</button>
@@ -404,38 +396,54 @@
                 <div id="sql-error-box" class="error-banner hidden" role="alert"></div>
                 <div id="sql-result-container" class="table-scroll"></div>
               </div>
-            </div>
+            </section>
           </div>
         </section>
 
         <!-- TAB 3: Model & Key Telemetry -->
         <section id="view-telemetry" class="tab-panel hidden">
-          <div class="telemetry-shell">
-            <div class="timeline-top-strip">
-              <div>
-                <h1 class="section-heading">Model Catalog, Key Pools &amp; Latency</h1>
-                <p id="telemetry-health-summary" class="muted-text mono-nums">
-                  Loading model registry and DBOS health...
-                </p>
+          <div class="stack-shell">
+            <section class="info-panel" data-panel-id="telemetry-keys">
+              <div class="info-panel-header" role="button" tabindex="0" aria-expanded="true">
+                <div class="info-panel-title-wrap">
+                  <h2 class="info-panel-title">Configured Key Slots</h2>
+                </div>
               </div>
-              <button id="btn-refresh-catalog" type="button" class="btn btn-primary">
-                Refresh Live Catalog
-              </button>
-            </div>
 
-            <div id="telemetry-summary-grid" class="kpi-strip"></div>
+              <div class="info-panel-body">
+                <form id="add-key-form" class="inset-form">
+                  <div class="form-row-key-top">
+                    <div class="field-group">
+                      <label for="key-provider-select" class="field-label">Provider</label>
+                      <select id="key-provider-select" class="select-input">
+                        <option value="opencode">opencode</option>
+                        <option value="nvidia">nvidia</option>
+                      </select>
+                    </div>
+                    <div class="field-group">
+                      <label for="key-label-input" class="field-label">Slot Label</label>
+                      <input id="key-label-input" type="text" class="text-input" placeholder="e.g. opencode_work" required />
+                    </div>
+                    <div class="field-group">
+                      <label for="key-secret-input" class="field-label">API Key</label>
+                      <input id="key-secret-input" type="password" class="text-input" placeholder="Paste provider API key" autocomplete="off" required />
+                    </div>
+                  </div>
+                  <div class="form-actions-right">
+                    <button id="btn-add-key" type="submit" class="btn btn-primary">Add Key</button>
+                  </div>
+                </form>
 
-            <div class="panel-box">
-              <div class="subpanel-header">
-                <h2>Configured Key Slots</h2>
+                <div id="telemetry-keys-container" class="table-scroll"></div>
               </div>
-              <div id="telemetry-keys-container" class="table-scroll"></div>
-            </div>
+            </section>
 
-            <div class="panel-box">
-              <div class="subpanel-header">
-                <h2>Model Catalog &amp; Capabilities</h2>
-                <div class="filter-inline">
+            <section class="info-panel" data-panel-id="telemetry-catalog">
+              <div class="info-panel-header" role="button" tabindex="0" aria-expanded="true">
+                <div class="info-panel-title-wrap">
+                  <h2 class="info-panel-title">Model Catalog &amp; Capabilities</h2>
+                </div>
+                <div class="info-panel-header-actions">
                   <select id="catalog-provider-filter" class="select-input compact-select" aria-label="Provider filter">
                     <option value="all">All Providers</option>
                     <option value="opencode">OpenCode Free</option>
@@ -450,15 +458,23 @@
                   </select>
                 </div>
               </div>
-              <div id="telemetry-catalog-container" class="table-scroll"></div>
-            </div>
 
-            <div class="panel-box">
-              <div class="subpanel-header">
-                <h2>Active Cooldowns &amp; Recent Attempts</h2>
+              <div class="info-panel-body">
+                <div id="telemetry-catalog-container" class="table-scroll"></div>
               </div>
-              <div id="telemetry-cooldowns-container" class="table-scroll"></div>
-            </div>
+            </section>
+
+            <section class="info-panel" data-panel-id="telemetry-cooldowns">
+              <div class="info-panel-header" role="button" tabindex="0" aria-expanded="true">
+                <div class="info-panel-title-wrap">
+                  <h2 class="info-panel-title">Active Cooldowns &amp; Recent Attempts</h2>
+                </div>
+              </div>
+
+              <div class="info-panel-body">
+                <div id="telemetry-cooldowns-container" class="table-scroll"></div>
+              </div>
+            </section>
           </div>
         </section>
       </main>

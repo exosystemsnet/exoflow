@@ -114,6 +114,15 @@ def _verify_exoflow_pg(uri: str, source: str, extra: dict | None = None) -> str:
     return uri
 
 
+def _boot_log(msg: str):
+    try:
+        SQLITE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(SQLITE_DIR / "boot.log", "a", encoding="utf-8") as fh:
+            fh.write(f"[{utc_now_iso()}] {msg}\n")
+    except Exception:
+        pass
+
+
 def _ensure_pg_exoflow_dsn() -> str | None:
     explicit = (os.environ.get("EXOFLOW_DATABASE_URL") or "").strip()
     if explicit:
@@ -123,6 +132,14 @@ def _ensure_pg_exoflow_dsn() -> str | None:
         return _verify_exoflow_pg(explicit, "EXOFLOW_DATABASE_URL")
 
     neon_errors = []
+    admin_url = (os.environ.get("DATABASE_URL_UNPOOLED") or os.environ.get("DATABASE_URL") or "").strip()
+    if admin_url:
+        try:
+            direct_uri = _replace_dsn_dbname(admin_url, "exoflow")
+            return _verify_exoflow_pg(direct_uri, "DATABASE_URL->exoflow(direct)")
+        except Exception as exc:
+            neon_errors.append(f"direct exoflow check: {type(exc).__name__}")
+
     neon_key = (os.environ.get("NEON_API_KEY") or "").strip()
     if neon_key:
         headers = {
@@ -136,7 +153,6 @@ def _ensure_pg_exoflow_dsn() -> str | None:
                 projects_res = _http_json("https://console.neon.tech/api/v2/projects", headers)
                 projects = projects_res.get("projects") or []
             except Exception as proj_exc:
-                # Retry with organization ID if NEON_API_KEY is org-scoped
                 orgs_res = _http_json("https://console.neon.tech/api/v2/users/me/organizations", headers)
                 orgs = orgs_res.get("organizations") or []
                 for org in orgs:
@@ -204,8 +220,6 @@ def _ensure_pg_exoflow_dsn() -> str | None:
         except Exception as exc:
             neon_errors.append(str(exc))
 
-    # Fallback: use unpooled/base DATABASE_URL solely to ensure database 'exoflow' exists, then connect strictly to /exoflow
-    admin_url = (os.environ.get("DATABASE_URL_UNPOOLED") or os.environ.get("DATABASE_URL") or "").strip()
     if admin_url:
         try:
             with psycopg.connect(admin_url, autocommit=True, connect_timeout=8) as admin_conn:
@@ -355,6 +369,18 @@ def _init_schema():
                         )
                     ) STORED
                 );
+                CREATE TABLE IF NOT EXISTS provider_key_slots (
+                    slot_id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL CHECK (provider IN ('opencode', 'nvidia')),
+                    slot_label TEXT NOT NULL,
+                    encrypted_key TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL DEFAULT '',
+                    masked_preview TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'managed' CHECK (source IN ('managed', 'env')),
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
                 CREATE INDEX IF NOT EXISTS idx_session_events_tsv ON session_events USING GIN (search_tsv);
                 CREATE INDEX IF NOT EXISTS idx_session_events_created ON session_events (created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_adr_clauses_adr ON adr_clauses (adr_id, sort_order);
@@ -503,6 +529,18 @@ def _init_schema():
                     metadata_json TEXT NOT NULL DEFAULT '{}',
                     dbos_workflow_id TEXT
                 );
+                CREATE TABLE IF NOT EXISTS provider_key_slots (
+                    slot_id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL CHECK (provider IN ('opencode', 'nvidia')),
+                    slot_label TEXT NOT NULL,
+                    encrypted_key TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL DEFAULT '',
+                    masked_preview TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'managed' CHECK (source IN ('managed', 'env')),
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE VIRTUAL TABLE IF NOT EXISTS session_events_fts USING fts5(
                     event_id UNINDEXED,
                     title,
@@ -593,6 +631,35 @@ def _normalize_open_questions(raw_questions) -> list[dict]:
     return out
 
 
+def _clean_event_title(raw_title: str) -> str:
+    s = str(raw_title or "").strip()
+    s = re.sub(r"^#{1,6}\s+", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or "Untitled event"
+
+
+def _sanitize_existing_session_titles():
+    """Remove stale leading Markdown heading markers stored in historical session_events rows."""
+    rows = _query_all("SELECT event_id, title FROM session_events WHERE substr(title, 1, 1) = '#'")
+    if not rows:
+        return
+    for r in rows:
+        clean = _clean_event_title(r["title"])
+        if clean == r["title"]:
+            continue
+        if DB_ENGINE == "postgres":
+            _execute("UPDATE session_events SET title = %s WHERE event_id = %s", (clean, r["event_id"]))
+        else:
+            with SQLITE_LOCK:
+                conn = _get_sqlite_conn()
+                try:
+                    conn.execute("UPDATE session_events SET title = ? WHERE event_id = ?", (clean, r["event_id"]))
+                    conn.execute("UPDATE session_events_fts SET title = ? WHERE event_id = ?", (clean, r["event_id"]))
+                    conn.commit()
+                finally:
+                    conn.close()
+
+
 def _bootstrap_initial_session_events():
     """Ensure DB session_events starts with ExoFlow's real markdown session history if empty."""
     existing = _query_one("SELECT COUNT(*) AS cnt FROM session_events")
@@ -604,7 +671,7 @@ def _bootstrap_initial_session_events():
     for c in parsed.get("clauses", []):
         if c["kind"] == "heading" and not c["body"]:
             continue
-        title = c["heading"] or c["section"] or "Session Note"
+        title = _clean_event_title(c.get("heading_text") or c["heading"] or c["section"] or "Session Note")
         record_session_event_wf({
             "repo_id": "exosystemsnet/exoflow",
             "branch": "main",
@@ -683,18 +750,17 @@ def _discover_doc_files() -> list[pathlib.Path]:
 
 def sync_docs_from_disk(force: bool = False) -> dict:
     files = _discover_doc_files()
+    existing_map = {}
+    if not force:
+        for r in _query_all("SELECT file_path, raw_sha256 FROM adr_documents"):
+            existing_map[r["file_path"]] = r["raw_sha256"]
+
     synced = 0
     for p in files:
         rel = p.relative_to(ROOT_DIR).as_posix()
         raw_md = p.read_text("utf-8")
         raw_sha = hashlib.sha256(raw_md.encode("utf-8")).hexdigest()
-        existing_doc = _query_one(
-            "SELECT adr_id, raw_sha256, version FROM adr_documents WHERE file_path = %s"
-            if DB_ENGINE == "postgres"
-            else "SELECT adr_id, raw_sha256, version FROM adr_documents WHERE file_path = ?",
-            (rel,),
-        )
-        if not force and existing_doc and existing_doc["raw_sha256"] == raw_sha:
+        if not force and existing_map.get(rel) == raw_sha:
             continue
 
         parsed = parse_markdown_document(rel, raw_md)
@@ -882,6 +948,7 @@ def dbos_step_persist_session_event(event: dict) -> dict:
 
     files_json = json.dumps(event.get("files_changed") or [])
     meta_json = json.dumps(metadata)
+    clean_title = _clean_event_title(event.get("title") or "Untitled event")
     wf_id = DBOS.workflow_id or event.get("dbos_workflow_id") or ""
 
     if DB_ENGINE == "postgres":
@@ -900,7 +967,7 @@ def dbos_step_persist_session_event(event: dict) -> dict:
                 event.get("visibility") or "shared",
                 event.get("author_email") or "exosystemsnet@gmail.com",
                 event.get("event_type") or "work",
-                event.get("title") or "Untitled event",
+                clean_title,
                 event.get("summary") or "",
                 files_json,
                 event.get("adr_id"),
@@ -926,7 +993,7 @@ def dbos_step_persist_session_event(event: dict) -> dict:
                         event.get("visibility") or "shared",
                         event.get("author_email") or "exosystemsnet@gmail.com",
                         event.get("event_type") or "work",
-                        event.get("title") or "Untitled event",
+                        clean_title,
                         event.get("summary") or "",
                         files_json,
                         event.get("adr_id"),
@@ -938,7 +1005,7 @@ def dbos_step_persist_session_event(event: dict) -> dict:
                     "INSERT INTO session_events_fts (event_id, title, summary, adr_id, files_changed_json, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
                     (
                         event_id,
-                        event.get("title") or "Untitled event",
+                        clean_title,
                         event.get("summary") or "",
                         event.get("adr_id") or "",
                         files_json,
@@ -1705,6 +1772,147 @@ def run_readonly_sql(payload: dict) -> dict:
     return {"ok": True, "engine": DB_ENGINE, "columns": columns, "rows": serialized, "rowCount": len(serialized)}
 
 
+def list_provider_key_slots(include_encrypted: bool = False) -> dict:
+    rows = _query_all("SELECT * FROM provider_key_slots ORDER BY created_at ASC, slot_id ASC")
+    slots = []
+    for r in rows:
+        item = {
+            "slot_id": r["slot_id"],
+            "provider": r["provider"],
+            "slot_label": r["slot_label"],
+            "fingerprint": r.get("fingerprint") or "",
+            "masked_preview": r.get("masked_preview") or "",
+            "source": r.get("source") or "managed",
+            "enabled": bool(r.get("enabled")),
+            "created_at": str(r.get("created_at") or ""),
+            "updated_at": str(r.get("updated_at") or ""),
+        }
+        if include_encrypted:
+            item["encrypted_key"] = r.get("encrypted_key") or ""
+        slots.append(item)
+    return {"ok": True, "slots": slots}
+
+
+def upsert_provider_key_slot(payload: dict) -> dict:
+    slot_id = str(payload.get("slot_id") or "").strip()
+    provider = str(payload.get("provider") or "").strip().lower()
+    slot_label = str(payload.get("slot_label") or "").strip()
+    source = str(payload.get("source") or "managed").strip().lower()
+    encrypted_key = str(payload.get("encrypted_key") or "").strip()
+    fingerprint = str(payload.get("fingerprint") or "").strip()
+    masked_preview = str(payload.get("masked_preview") or "").strip()
+    enabled = bool(payload.get("enabled", True))
+
+    if not slot_id or not re.match(r"^[a-zA-Z0-9_-]{2,64}$", slot_id):
+        raise ValueError("Valid slot_id (alphanumeric/underscore/hyphen) is required")
+    if provider not in ("opencode", "nvidia"):
+        raise ValueError("provider must be 'opencode' or 'nvidia'")
+    if source not in ("managed", "env"):
+        raise ValueError("source must be 'managed' or 'env'")
+    if not slot_label:
+        slot_label = slot_id
+    if source == "managed" and not encrypted_key:
+        raise ValueError("encrypted_key is required for managed key slots")
+
+    now = utc_now_iso()
+    if DB_ENGINE == "postgres":
+        _execute(
+            """
+            INSERT INTO provider_key_slots
+                (slot_id, provider, slot_label, encrypted_key, fingerprint, masked_preview, source, enabled, created_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
+            ON CONFLICT (slot_id) DO UPDATE SET
+                provider = EXCLUDED.provider,
+                slot_label = EXCLUDED.slot_label,
+                encrypted_key = CASE WHEN EXCLUDED.encrypted_key <> '' THEN EXCLUDED.encrypted_key ELSE provider_key_slots.encrypted_key END,
+                fingerprint = CASE WHEN EXCLUDED.fingerprint <> '' THEN EXCLUDED.fingerprint ELSE provider_key_slots.fingerprint END,
+                masked_preview = CASE WHEN EXCLUDED.masked_preview <> '' THEN EXCLUDED.masked_preview ELSE provider_key_slots.masked_preview END,
+                enabled = EXCLUDED.enabled,
+                updated_at = NOW()
+            """,
+            (slot_id, provider, slot_label, encrypted_key, fingerprint, masked_preview, source, enabled),
+        )
+    else:
+        _execute(
+            """
+            INSERT INTO provider_key_slots
+                (slot_id, provider, slot_label, encrypted_key, fingerprint, masked_preview, source, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (slot_id) DO UPDATE SET
+                provider = excluded.provider,
+                slot_label = excluded.slot_label,
+                encrypted_key = CASE WHEN excluded.encrypted_key <> '' THEN excluded.encrypted_key ELSE provider_key_slots.encrypted_key END,
+                fingerprint = CASE WHEN excluded.fingerprint <> '' THEN excluded.fingerprint ELSE provider_key_slots.fingerprint END,
+                masked_preview = CASE WHEN excluded.masked_preview <> '' THEN excluded.masked_preview ELSE provider_key_slots.masked_preview END,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at
+            """,
+            (slot_id, provider, slot_label, encrypted_key, fingerprint, masked_preview, source, 1 if enabled else 0, now, now),
+        )
+    return {"ok": True, "slot_id": slot_id, "enabled": enabled}
+
+
+def set_provider_key_enabled(payload: dict) -> dict:
+    slot_id = str(payload.get("slot_id") or "").strip()
+    if not slot_id:
+        raise ValueError("slot_id is required")
+    enabled = bool(payload.get("enabled", True))
+    row = _query_one(
+        "SELECT slot_id FROM provider_key_slots WHERE slot_id = %s"
+        if DB_ENGINE == "postgres"
+        else "SELECT slot_id FROM provider_key_slots WHERE slot_id = ?",
+        (slot_id,),
+    )
+    if not row:
+        provider = str(payload.get("provider") or "").strip().lower()
+        if provider not in ("opencode", "nvidia"):
+            raise ValueError(f"Key slot '{slot_id}' not found")
+        return upsert_provider_key_slot({
+            "slot_id": slot_id,
+            "provider": provider,
+            "slot_label": str(payload.get("slot_label") or slot_id),
+            "source": "env",
+            "fingerprint": str(payload.get("fingerprint") or ""),
+            "masked_preview": str(payload.get("masked_preview") or ""),
+            "enabled": enabled,
+        })
+
+    if DB_ENGINE == "postgres":
+        _execute(
+            "UPDATE provider_key_slots SET enabled = %s, updated_at = NOW() WHERE slot_id = %s",
+            (enabled, slot_id),
+        )
+    else:
+        _execute(
+            "UPDATE provider_key_slots SET enabled = ?, updated_at = ? WHERE slot_id = ?",
+            (1 if enabled else 0, utc_now_iso(), slot_id),
+        )
+    return {"ok": True, "slot_id": slot_id, "enabled": enabled}
+
+
+def delete_provider_key_slot(payload: dict) -> dict:
+    slot_id = str(payload.get("slot_id") or "").strip()
+    if not slot_id:
+        raise ValueError("slot_id is required")
+    row = _query_one(
+        "SELECT slot_id, source FROM provider_key_slots WHERE slot_id = %s"
+        if DB_ENGINE == "postgres"
+        else "SELECT slot_id, source FROM provider_key_slots WHERE slot_id = ?",
+        (slot_id,),
+    )
+    if not row:
+        raise ValueError(f"Managed key slot '{slot_id}' not found")
+    if row.get("source") != "managed":
+        raise ValueError("Environment-configured key slots cannot be deleted; toggle enabled state instead")
+    _execute(
+        "DELETE FROM provider_key_slots WHERE slot_id = %s"
+        if DB_ENGINE == "postgres"
+        else "DELETE FROM provider_key_slots WHERE slot_id = ?",
+        (slot_id,),
+    )
+    return {"ok": True, "slot_id": slot_id}
+
+
 class WorkerHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1775,6 +1983,12 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 return
             if path == "/session/context":
                 self._send_json(200, get_session_context_summary())
+                return
+            if path == "/keys":
+                self._send_json(200, list_provider_key_slots(include_encrypted=False))
+                return
+            if path == "/keys/pool":
+                self._send_json(200, list_provider_key_slots(include_encrypted=True))
                 return
             self._send_json(404, {"ok": False, "error": "Unknown GET route"})
         except Exception as exc:
@@ -1877,6 +2091,15 @@ class WorkerHandler(BaseHTTPRequestHandler):
             if path == "/session/export-md":
                 self._send_json(200, export_session_markdown())
                 return
+            if path == "/keys/upsert":
+                self._send_json(200, upsert_provider_key_slot(body))
+                return
+            if path == "/keys/state":
+                self._send_json(200, set_provider_key_enabled(body))
+                return
+            if path == "/keys/delete":
+                self._send_json(200, delete_provider_key_slot(body))
+                return
             self._send_json(404, {"ok": False, "error": "Unknown POST route"})
         except ValueError as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
@@ -1885,9 +2108,18 @@ class WorkerHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    _init_dbos()
-    sync_docs_from_disk(force=False)
-    _bootstrap_initial_session_events()
-    print(f"DBOS worker listening on http://{WORKER_HOST}:{WORKER_PORT} (engine={DB_ENGINE}, db={NEON_INFO.get('database')})", flush=True)
-    server = ThreadingHTTPServer((WORKER_HOST, WORKER_PORT), WorkerHandler)
-    server.serve_forever()
+    try:
+        _boot_log("worker start")
+        _init_dbos()
+        _boot_log(f"dbos ready engine={DB_ENGINE}")
+        sync_docs_from_disk(force=False)
+        _boot_log("sync_docs_from_disk done")
+        _bootstrap_initial_session_events()
+        _sanitize_existing_session_titles()
+        _boot_log(f"serving http://{WORKER_HOST}:{WORKER_PORT}")
+        print(f"DBOS worker listening on http://{WORKER_HOST}:{WORKER_PORT} (engine={DB_ENGINE}, db={NEON_INFO.get('database')})", flush=True)
+        server = ThreadingHTTPServer((WORKER_HOST, WORKER_PORT), WorkerHandler)
+        server.serve_forever()
+    except Exception as boot_exc:
+        _boot_log(f"FATAL {type(boot_exc).__name__}: {boot_exc}")
+        raise
