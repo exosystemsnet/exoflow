@@ -416,6 +416,7 @@ async function syncRepoToGitHub(body) {
     await runGit(['symbolic-ref', 'HEAD', 'refs/heads/main'], gitEnv);
     await runGit(['reset', '--mixed', 'refs/heads/main'], gitEnv, ROOT_DIR);
     await runGit(['add', '-A'], gitEnv, ROOT_DIR);
+    await runGit(['rm', '-r', '--cached', '--ignore-unmatch', '.aistudio'], gitEnv, ROOT_DIR);
 
     const { stdout: stagedRaw } = await runGit(['diff', '--cached', '--name-only'], gitEnv, ROOT_DIR);
     const stagedFiles = stagedRaw
@@ -423,9 +424,22 @@ async function syncRepoToGitHub(body) {
       .map((f) => f.trim())
       .filter(Boolean);
 
-    const forbidden = stagedFiles.filter(
-      (f) => f.startsWith('public/assets/aistudio/') || f === '.env' || f.startsWith('.env.')
+    const { stdout: addedRaw } = await runGit(
+      ['diff', '--cached', '--name-only', '--diff-filter=ACMR'],
+      gitEnv,
+      ROOT_DIR
     );
+    const forbidden = addedRaw
+      .split(/\r?\n/)
+      .map((f) => f.trim())
+      .filter(Boolean)
+      .filter(
+        (f) =>
+          f.startsWith('public/assets/aistudio/') ||
+          f.startsWith('.aistudio/') ||
+          f === '.env' ||
+          f.startsWith('.env.')
+      );
     if (forbidden.length > 0) {
       await runGit(['reset', '--mixed', 'refs/heads/main'], gitEnv, ROOT_DIR);
       throw new Error(`Refusing to stage sensitive paths: ${forbidden.join(', ')}`);
