@@ -362,10 +362,11 @@
 
               <div class="info-panel-body">
                 <div class="sql-preset-row" role="group" aria-label="SQL Presets">
-                  <button type="button" class="preset-btn" data-sql-preset="events">Recent Session Events</button>
-                  <button type="button" class="preset-btn" data-sql-preset="adrs">ADR Documents &amp; Status</button>
-                  <button type="button" class="preset-btn" data-sql-preset="clauses">Proposed &amp; Amended Clauses</button>
-                  <button type="button" class="preset-btn" data-sql-preset="triggers">Trigger Outbox</button>
+                  <button type="button" class="preset-btn" data-sql-preset="events">Decisions &amp; Discussions</button>
+                  <button type="button" class="preset-btn" data-sql-preset="adrs">ADR Status Overview</button>
+                  <button type="button" class="preset-btn" data-sql-preset="pending">Pending &amp; Edited Clauses</button>
+                  <button type="button" class="preset-btn" data-sql-preset="triggers">Trigger Executions</button>
+                  <button type="button" class="preset-btn" data-sql-preset="runs">Model Run Latency</button>
                 </div>
 
                 <textarea
@@ -373,7 +374,7 @@
                   class="code-textarea sql-textarea"
                   rows="4"
                   spellcheck="false"
-                >SELECT event_id, event_type, adr_id, author_email, title, created_at FROM session_events ORDER BY created_at DESC</textarea>
+                >SELECT event_type, adr_id, author_email, title, created_at FROM session_events WHERE event_type IN ('decision', 'discussion', 'doc-edit', 'opencode-run') ORDER BY created_at DESC</textarea>
 
                 <div class="sql-run-bar">
                   <div class="sql-controls-left">
@@ -394,7 +395,7 @@
 
                 <div id="sql-dynamic-filters" class="sql-dynamic-filters hidden"></div>
                 <div id="sql-error-box" class="error-banner hidden" role="alert"></div>
-                <div id="sql-result-container" class="table-scroll"></div>
+                <div id="sql-result-container" class="sql-table-wrap"></div>
               </div>
             </section>
           </div>
@@ -406,31 +407,31 @@
             <section class="info-panel" data-panel-id="telemetry-keys">
               <div class="info-panel-header" role="button" tabindex="0" aria-expanded="true">
                 <div class="info-panel-title-wrap">
-                  <h2 class="info-panel-title">Configured Key Slots</h2>
+                  <h2 class="info-panel-title">API Keys</h2>
                 </div>
               </div>
 
               <div class="info-panel-body">
                 <form id="add-key-form" class="inset-form">
-                  <div class="form-row-key-top">
+                  <div class="form-row-key-inline">
                     <div class="field-group">
                       <label for="key-provider-select" class="field-label">Provider</label>
                       <select id="key-provider-select" class="select-input">
-                        <option value="opencode">opencode</option>
-                        <option value="nvidia">nvidia</option>
+                        <option value="opencode">OpenCode</option>
+                        <option value="nvidia">NVIDIA NIM</option>
                       </select>
                     </div>
                     <div class="field-group">
-                      <label for="key-label-input" class="field-label">Slot Label</label>
-                      <input id="key-label-input" type="text" class="text-input" placeholder="e.g. opencode_work" required />
+                      <label for="key-label-input" class="field-label">Label</label>
+                      <input id="key-label-input" type="text" class="text-input" placeholder="e.g. OpenCode Secondary" required />
                     </div>
                     <div class="field-group">
                       <label for="key-secret-input" class="field-label">API Key</label>
                       <input id="key-secret-input" type="password" class="text-input" placeholder="Paste provider API key" autocomplete="off" required />
                     </div>
-                  </div>
-                  <div class="form-actions-right">
-                    <button id="btn-add-key" type="submit" class="btn btn-primary">Add Key</button>
+                    <div class="field-group form-inline-submit">
+                      <button id="btn-add-key" type="submit" class="btn btn-primary">Add Key</button>
+                    </div>
                   </div>
                 </form>
 
@@ -444,17 +445,8 @@
                   <h2 class="info-panel-title">Model Catalog &amp; Capabilities</h2>
                 </div>
                 <div class="info-panel-header-actions">
-                  <select id="catalog-provider-filter" class="select-input compact-select" aria-label="Provider filter">
-                    <option value="all">All Providers</option>
-                    <option value="opencode">OpenCode Free</option>
-                    <option value="nvidia">NVIDIA NIM</option>
-                  </select>
-                  <select id="catalog-modality-filter" class="select-input compact-select" aria-label="Modality filter">
-                    <option value="all">All Modalities</option>
-                    <option value="image">Image / Vision</option>
-                    <option value="video">Video</option>
-                    <option value="audio">Audio</option>
-                    <option value="pdf">PDF</option>
+                  <select id="catalog-key-filter" class="select-input compact-select" aria-label="Filter models by API key">
+                    <option value="all">All API Keys</option>
                   </select>
                 </div>
               </div>

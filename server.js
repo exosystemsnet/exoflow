@@ -354,8 +354,9 @@ function classifyFailure(errorText = '', exitCode = null) {
 
 function recordTelemetryEvent(entry) {
   ensureTelemetryDir();
+  const stamped = { ts: new Date().toISOString(), ...entry };
   try {
-    const line = JSON.stringify({ ts: new Date().toISOString(), ...entry });
+    const line = JSON.stringify(stamped);
     fs.appendFileSync(RUNS_LOG_PATH, `${line}\n`, { mode: 0o600 });
     const lines = fs.readFileSync(RUNS_LOG_PATH, 'utf8').trim().split('\n');
     if (lines.length > 500) {
@@ -365,6 +366,7 @@ function recordTelemetryEvent(entry) {
     // Telemetry append must not break execution
   }
 
+  let cooldownObj = null;
   if (entry.eventType === 'attempt') {
     const cooldowns = readCooldowns();
     const k = cooldownKey(entry.provider, entry.keySlot, entry.model);
@@ -375,20 +377,28 @@ function recordTelemetryEvent(entry) {
       const cls = classifyFailure(entry.error, entry.exitCode);
       const targetKey = cls.keyWide ? cooldownKey(entry.provider, entry.keySlot, '*') : k;
       const prev = cooldowns[targetKey] || { failCount: 0 };
-      cooldowns[targetKey] = {
+      cooldownObj = {
         provider: entry.provider,
         keySlot: entry.keySlot,
+        keyLabel: entry.keyLabel || entry.envName || entry.keySlot,
         model: cls.keyWide ? '*' : entry.model,
         kind: cls.kind,
         deprecated: Boolean(cls.deprecated),
         failCount: (prev.failCount || 0) + 1,
         lastError: String(entry.error || '').slice(0, 300),
-        lastFailedAt: new Date().toISOString(),
+        lastFailedAt: stamped.ts,
         cooldownUntil: Date.now() + cls.cooldownMs,
       };
+      cooldowns[targetKey] = cooldownObj;
     }
     writeCooldowns(cooldowns);
   }
+
+  dbosClient
+    .request('POST', '/telemetry/run', { ...stamped, cooldown: cooldownObj })
+    .catch(() => {
+      // Keep local fallback if worker is restarting
+    });
 }
 
 function readAllTelemetryRuns() {
@@ -490,8 +500,21 @@ function readTelemetrySummary() {
     ok: true,
     activeCooldowns,
     modelStats: computeModelStats(allRuns),
+    modelStatsByKey: [],
     recentRuns,
   };
+}
+
+async function readTelemetrySummaryAsync() {
+  try {
+    const dbSummary = await dbosClient.request('GET', '/telemetry/summary');
+    if (dbSummary && dbSummary.ok) {
+      return dbSummary;
+    }
+  } catch {
+    // Fall back to local ephemeral cache
+  }
+  return readTelemetrySummary();
 }
 
 function sortByPreference(list, preferredOrder) {
@@ -1092,7 +1115,10 @@ async function dispatchOpenCodeRun(body) {
     id.startsWith('opencode/') ? id.slice('opencode/'.length) : id
   );
 
-  const telemetryStats = computeModelStats(readAllTelemetryRuns());
+  const telemetrySummary = await readTelemetrySummaryAsync();
+  const telemetryStats = telemetrySummary.modelStats?.length
+    ? telemetrySummary.modelStats
+    : computeModelStats(readAllTelemetryRuns());
   const rankedModels = rankModelsByTelemetry(
     interleaveProviderCatalogs(catalog.freeOpenCodeModels, catalog.liveNvidiaChatModels),
     telemetryStats
@@ -1144,7 +1170,7 @@ async function dispatchOpenCodeRun(body) {
     } else {
       const pool = opencodeKeys.length
         ? opencodeKeys
-        : [{ slot: 'opencode_anon', envName: 'NONE', key: '', fingerprint: 'none' }];
+        : [{ slot: 'opencode_anon', slotLabel: 'anonymous', envName: 'NONE', key: '', fingerprint: 'none' }];
       for (const k of pool) {
         const slotInfo = catalog.opencodeKeySlots.find((s) => s.slot === k.slot);
         if (slotInfo && slotInfo.ok && slotInfo.freeModels.length > 0 && !slotInfo.freeModels.includes(model)) {
@@ -1156,6 +1182,11 @@ async function dispatchOpenCodeRun(body) {
   }
 
   const cooldowns = readCooldowns();
+  for (const c of telemetrySummary.activeCooldowns || []) {
+    if (c.provider && c.keySlot && c.model) {
+      cooldowns[cooldownKey(c.provider, c.keySlot, c.model)] = c;
+    }
+  }
   const now = Date.now();
   const activePairs = [];
   const coolingPairs = [];
@@ -1191,6 +1222,7 @@ async function dispatchOpenCodeRun(body) {
       provider: pair.provider,
       model: pair.model,
       keySlot: pair.keyInfo.slot,
+      keyLabel: pair.keyInfo.slotLabel || pair.keyInfo.envName || pair.keyInfo.slot,
       envName: pair.keyInfo.envName,
       ok: result.ok,
       durationMs,
@@ -1502,7 +1534,7 @@ async function handleWorkbenchApi(req, res, parsedUrl) {
   if (urlPath === '/api/workbench/telemetry' && req.method === 'GET') {
     const [catalog, telemetry, workerHealth] = await Promise.all([
       listOpenCodeModels({ force: false }),
-      Promise.resolve(readTelemetrySummary()),
+      readTelemetrySummaryAsync(),
       dbosClient.request('GET', '/healthz').catch((e) => ({ ok: false, error: e.message })),
     ]);
     sendJson(res, 200, { ok: true, catalog, telemetry, workerHealth });
@@ -1519,14 +1551,14 @@ async function handleWorkbenchApi(req, res, parsedUrl) {
   if (urlPath === '/api/workbench/keys' && req.method === 'POST') {
     const body = await readJsonBody(req);
     const provider = String(body.provider || '').trim().toLowerCase();
-    const slotLabel = String(body.slot_label || '').trim();
+    const slotLabel = String(body.label || body.slot_label || '').trim();
     const apiKey = String(body.api_key || '').trim();
     if (!['opencode', 'nvidia'].includes(provider)) {
       sendJson(res, 400, { ok: false, error: "Provider must be 'opencode' or 'nvidia'." });
       return;
     }
     if (!slotLabel || slotLabel.length > 64) {
-      sendJson(res, 400, { ok: false, error: 'Slot label (1–64 characters) is required.' });
+      sendJson(res, 400, { ok: false, error: 'Key label (1–64 characters) is required.' });
       return;
     }
     if (apiKey.length < 8) {
@@ -1556,7 +1588,7 @@ async function handleWorkbenchApi(req, res, parsedUrl) {
       catalogCache = null;
       await listOpenCodeModels({ force: true }).catch(() => {});
     }
-    sendJson(res, resData.ok ? 201 : 400, { ...resData, masked_preview: maskedPreview, fingerprint });
+    sendJson(res, resData.ok ? 201 : 400, { ...resData, label: slotLabel, masked_preview: maskedPreview, fingerprint });
     return;
   }
   if (urlPath.startsWith('/api/workbench/keys/') && req.method === 'PATCH') {
@@ -1572,7 +1604,8 @@ async function handleWorkbenchApi(req, res, parsedUrl) {
         }
       }
       writeCooldowns(cooldowns);
-      sendJson(res, 200, { ok: true, slot_id: slotId, cleared });
+      const dbClear = await dbosClient.request('POST', '/telemetry/cooldown/clear', { keySlot: slotId }).catch(() => ({ cleared: 0 }));
+      sendJson(res, 200, { ok: true, slot_id: slotId, cleared: Math.max(cleared, dbClear.cleared || 0) });
       return;
     }
     const resData = await dbosClient.request('POST', '/keys/state', {
@@ -1672,13 +1705,24 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (urlPath === '/internal/opencode/telemetry' && req.method === 'GET') {
-        sendJson(res, 200, readTelemetrySummary());
+        sendJson(res, 200, await readTelemetrySummaryAsync());
         return;
       }
       if (urlPath === '/internal/opencode/run' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const result = await dispatchOpenCodeRun(body);
         sendJson(res, result.ok ? 200 : 502, result);
+        return;
+      }
+      if (urlPath === '/internal/session/events' && req.method === 'GET') {
+        const resData = await dbosClient.request('GET', `/session/events${parsedUrl.search}`);
+        sendJson(res, resData.ok ? 200 : 500, resData);
+        return;
+      }
+      if (urlPath === '/internal/session/event' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const resData = await dbosClient.request('POST', '/session/events', body);
+        sendJson(res, resData.ok ? 201 : 400, resData);
         return;
       }
       if (urlPath === '/internal/git/sync' && req.method === 'POST') {

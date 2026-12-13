@@ -2,12 +2,84 @@ const TOKEN_STORAGE_KEY = 'exoflow_workbench_token';
 
 const SQL_PRESETS = {
   events:
-    'SELECT event_id, event_type, adr_id, author_email, title, created_at FROM session_events ORDER BY created_at DESC',
+    "SELECT event_type, adr_id, author_email, title, created_at FROM session_events WHERE event_type IN ('decision', 'discussion', 'doc-edit', 'opencode-run') ORDER BY created_at DESC",
   adrs: 'SELECT adr_id, status, adr_type, title, version, updated_at FROM adr_documents ORDER BY adr_id ASC',
-  clauses:
-    'SELECT clause_id, adr_id, section_kind, status, heading_text, version, updated_at FROM adr_clauses ORDER BY adr_id ASC, sort_order ASC',
+  pending:
+    "SELECT adr_id, status, section_kind, heading_text, version, updated_at FROM adr_clauses WHERE status != 'accepted' OR version > 1 ORDER BY updated_at DESC, adr_id ASC, sort_order ASC",
   triggers:
-    'SELECT event_id, clause_id, adr_id, trigger_kind, old_status, new_status, status, result_summary, created_at FROM adr_trigger_events ORDER BY created_at DESC',
+    "SELECT adr_id, trigger_kind, old_status, new_status, status, result_summary, created_at FROM adr_trigger_events WHERE result_summary <> '' ORDER BY created_at DESC",
+  runs:
+    'SELECT provider, key_label, model, ok, duration_ms, error, created_at FROM inference_runs ORDER BY created_at DESC',
+};
+
+const HUMAN_COLUMN_LABELS = {
+  event_id: 'Event ID',
+  event_type: 'Event Type',
+  adr_id: 'ADR',
+  author_email: 'Author',
+  created_at: 'Timestamp',
+  updated_at: 'Updated',
+  adr_type: 'Category',
+  clause_id: 'Clause',
+  section_kind: 'Section',
+  heading_text: 'Heading',
+  heading: 'Heading',
+  status: 'Status',
+  old_status: 'Previous Status',
+  new_status: 'New Status',
+  trigger_kind: 'Trigger',
+  transition: 'Transition',
+  result_summary: 'Outcome',
+  bound_targets: 'Targets',
+  bound_targets_json: 'Targets',
+  required_modalities: 'Modalities',
+  required_modalities_json: 'Modalities',
+  dbos_workflow_id: 'Workflow',
+  file_path: 'File Path',
+  parent_adr_id: 'Parent ADR',
+  sort_order: 'Order',
+  version: 'Version',
+  title: 'Title',
+  summary: 'Summary',
+  repo_id: 'Repository',
+  branch: 'Branch',
+  visibility: 'Visibility',
+  provider: 'Provider',
+  key_slot: 'API Key',
+  keySlot: 'API Key',
+  key_label: 'API Key',
+  keyLabel: 'API Key',
+  slot_id: 'API Key',
+  slot_label: 'Label',
+  label: 'Label',
+  source: 'Source',
+  key_preview: 'Key',
+  masked_preview: 'Key',
+  state: 'Status',
+  health: 'Health',
+  models: 'Models',
+  actions: 'Actions',
+  model: 'Model',
+  modalities: 'Modalities',
+  context: 'Context Window',
+  context_limit: 'Context Window',
+  runs: 'Runs',
+  success_rate: 'Success Rate',
+  avg_latency_ms: 'Avg Latency',
+  max_latency_ms: 'Max Latency',
+  duration_ms: 'Duration',
+  fail_count: 'Failures',
+  failCount: 'Failures',
+  cooldown_until: 'Cooldown Expires',
+  cooldownUntil: 'Cooldown Expires',
+  last_error: 'Last Error',
+  lastError: 'Last Error',
+  kind: 'Reason',
+  outcome: 'Outcome',
+  detail: 'Detail',
+  time: 'Timestamp',
+  ok: 'Succeeded',
+  exit_code: 'Exit Code',
 };
 
 const state = {
@@ -39,6 +111,7 @@ const state = {
   adrs: [],
   adrSearch: '',
   expandedParentAdrs: new Set(), // Non-persisted per UI uniformity rules
+  expandedClauseIds: new Set(), // Non-persisted; all ADR clause cards default collapsed
   currentAdrDetail: null,
   editingClauseId: null,
   lastDiff: '',
@@ -110,15 +183,83 @@ function formatLocalTimestamp(isoStr) {
   )}:${pad2(dt.getSeconds())}`;
 }
 
+function formatCompactTimestamp(isoStr) {
+  if (!isoStr) return '';
+  const dt = new Date(isoStr);
+  if (Number.isNaN(dt.getTime())) return String(isoStr).slice(0, 16);
+  return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())} ${pad2(dt.getHours())}:${pad2(
+    dt.getMinutes()
+  )}`;
+}
+
+function formatHumanColumnLabel(col) {
+  if (!col) return '';
+  if (HUMAN_COLUMN_LABELS[col]) return HUMAN_COLUMN_LABELS[col];
+  return String(col)
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (m) => m.toUpperCase())
+    .replace(/\b(Id|Adr|Dbos|Api|Url)\b/gi, (m) => m.toUpperCase());
+}
+
+const SECTION_KIND_LABELS = {
+  context: 'Context',
+  decision_drivers: 'Decision Drivers',
+  considered_options: 'Considered Options',
+  decision_outcome: 'Decision Outcome',
+  consequences: 'Consequences',
+  confirmers: 'Confirmation',
+  pros_and_cons: 'Pros and Cons',
+  more_information: 'More Information',
+  preamble: 'Overview',
+  section: 'Section',
+};
+
+function formatSectionKindLabel(kind) {
+  const k = String(kind || '').trim().toLowerCase();
+  if (!k) return 'Section';
+  if (SECTION_KIND_LABELS[k]) return SECTION_KIND_LABELS[k];
+  return k.replace(/_/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase());
+}
+
+function formatProviderName(provider) {
+  const p = String(provider || '').toLowerCase();
+  if (p === 'opencode') return 'OpenCode';
+  if (p === 'nvidia') return 'NVIDIA NIM';
+  return provider || 'Unknown';
+}
+
+function formatDurationMs(ms) {
+  if (ms == null || !Number.isFinite(Number(ms))) return '—';
+  const n = Math.round(Number(ms));
+  if (n < 1000) return `${n} ms`;
+  return `${(n / 1000).toFixed(2)} s`;
+}
+
+function formatCount(val) {
+  if (val == null || val === '' || !Number.isFinite(Number(val))) return '—';
+  return Number(val).toLocaleString('en-US');
+}
+
 function statusClass(status) {
   const s = String(status || '').toLowerCase();
-  if (s === 'accepted' || s === 'active' || s === 'resolved' || s === 'dispatched' || s === 'decision' || s === 'enabled' || s === 'ready') {
+  if (
+    s === 'accepted' ||
+    s === 'active' ||
+    s === 'resolved' ||
+    s === 'dispatched' ||
+    s === 'decision' ||
+    s === 'enabled' ||
+    s === 'ready' ||
+    s === 'succeeded' ||
+    s === 'yes'
+  ) {
     return 'status-accepted';
   }
-  if (s === 'amended' || s === 'promoted' || s === 'doc-edit' || s === 'workflow-trigger' || s === 'git-push') {
+  if (s === 'amended' || s === 'promoted' || s === 'doc-edit' || s === 'workflow-trigger' || s === 'git-push' || s === 'opencode-run') {
     return 'status-amended';
   }
-  if (s === 'rejected' || s === 'error' || s === 'failed') {
+  if (s === 'rejected' || s === 'error' || s === 'failed' || s === 'no') {
     return 'status-danger';
   }
   return 'status-proposed';
@@ -418,7 +559,10 @@ function bindUniformInfoPanels() {
 
 /* ==================== RESIZABLE SIDEBAR SPLITTER ==================== */
 function applySidebarWidth(widthPx) {
-  const clamped = Math.min(520, Math.max(220, Math.round(Number(widthPx) || 296)));
+  const grid = $('workbench-grid');
+  const requested = Math.round(Number(widthPx) || 296);
+  const maxAllowed = grid && grid.clientWidth > 260 ? grid.clientWidth - 160 : requested;
+  const clamped = Math.min(maxAllowed, Math.max(120, requested));
   state.prefs.sidebarWidth = clamped;
   document.documentElement.style.setProperty('--sidebar-width', `${clamped}px`);
   return clamped;
@@ -619,6 +763,7 @@ async function selectAdr(adrId) {
   const data = await apiFetch(`/api/workbench/adrs/${encodeURIComponent(adrId)}`);
   state.currentAdrDetail = data;
   state.editingClauseId = null;
+  state.expandedClauseIds.clear();
   state.prefs.selectedAdrId = adrId;
   savePrefsDebounced();
   renderAdrTree();
@@ -705,11 +850,38 @@ function renderCurrentAdr() {
   clauseList.replaceChildren();
 
   for (const cl of clauses) {
+    const isEditing = state.editingClauseId === cl.clause_id;
+    const isExpanded = isEditing || state.expandedClauseIds.has(cl.clause_id);
     const card = document.createElement('div');
-    card.className = 'clause-row';
+    card.className = `clause-row${isExpanded ? '' : ' is-collapsed'}`;
 
     const top = document.createElement('div');
     top.className = 'clause-top';
+    top.setAttribute('role', 'button');
+    top.tabIndex = 0;
+    top.setAttribute('aria-expanded', String(isExpanded));
+
+    const toggleClause = () => {
+      if (state.expandedClauseIds.has(cl.clause_id)) {
+        state.expandedClauseIds.delete(cl.clause_id);
+        if (state.editingClauseId === cl.clause_id) state.editingClauseId = null;
+      } else {
+        state.expandedClauseIds.add(cl.clause_id);
+      }
+      renderCurrentAdr();
+    };
+
+    top.addEventListener('click', (e) => {
+      if (e.target.closest('button, a, input, select, textarea')) return;
+      toggleClause();
+    });
+    top.addEventListener('keydown', (e) => {
+      if (e.target !== top) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleClause();
+      }
+    });
 
     const left = document.createElement('div');
     const heading = document.createElement('h3');
@@ -723,7 +895,7 @@ function renderCurrentAdr() {
     st.textContent = cl.status;
     const cidSpan = document.createElement('span');
     cidSpan.className = 'mono-nums';
-    cidSpan.textContent = `${cl.clause_id} · ${cl.section_kind} · v${cl.version}`;
+    cidSpan.textContent = `${formatSectionKindLabel(cl.section_kind)} · v${cl.version}`;
     meta.append(st, document.createTextNode(' · '), cidSpan);
     left.append(heading, meta);
 
@@ -734,9 +906,15 @@ function renderCurrentAdr() {
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'btn btn-secondary btn-compact';
-      editBtn.textContent = state.editingClauseId === cl.clause_id ? 'Close Editor' : 'Edit Clause';
-      editBtn.addEventListener('click', () => {
-        state.editingClauseId = state.editingClauseId === cl.clause_id ? null : cl.clause_id;
+      editBtn.textContent = isEditing ? 'Close Editor' : 'Edit Clause';
+      editBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (isEditing) {
+          state.editingClauseId = null;
+        } else {
+          state.editingClauseId = cl.clause_id;
+          state.expandedClauseIds.add(cl.clause_id);
+        }
         renderCurrentAdr();
       });
       actions.appendChild(editBtn);
@@ -746,7 +924,10 @@ function renderCurrentAdr() {
         approveBtn.type = 'button';
         approveBtn.className = 'btn btn-primary btn-compact';
         approveBtn.textContent = 'Approve Clause';
-        approveBtn.addEventListener('click', () => handleApproveClause(cl.clause_id, null));
+        approveBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          handleApproveClause(cl.clause_id, null);
+        });
         actions.appendChild(approveBtn);
       }
     }
@@ -766,7 +947,7 @@ function renderCurrentAdr() {
     }
     card.appendChild(body);
 
-    if (state.editingClauseId === cl.clause_id) {
+    if (isEditing) {
       const edBox = document.createElement('div');
       edBox.className = 'clause-editor-box';
       const ta = document.createElement('textarea');
@@ -788,7 +969,7 @@ function renderCurrentAdr() {
           state.lastDiff = res.document?.diff || '';
           state.editingClauseId = null;
           showToast(
-            `Reverted ${cl.clause_id} to proposed; ${
+            `Reverted clause to proposal; ${
               res.workflow?.blastRadius?.impactedAdrs?.length || 0
             } sibling ADR(s) in blast radius.`
           );
@@ -857,7 +1038,7 @@ function renderCurrentAdr() {
         transition: `${t.old_status || 'new'} -> ${t.new_status}`,
         status: t.status,
         result_summary: t.result_summary || t.dbos_workflow_id || '',
-        created_at: formatLocalTimestamp(t.created_at),
+        created_at: t.created_at,
       }))
     );
   }
@@ -1162,17 +1343,34 @@ function renderSqlDynamicFilters() {
     return;
   }
 
+  const EXCLUDE_FILTER_COLS = new Set([
+    'title',
+    'summary',
+    'result_summary',
+    'heading_text',
+    'heading',
+    'error',
+    'detail',
+    'created_at',
+    'updated_at',
+    'duration_ms',
+    'clause_id',
+    'event_id',
+    'dbos_workflow_id',
+  ]);
   let hasFilter = false;
   for (const col of res.columns) {
+    if (EXCLUDE_FILTER_COLS.has(String(col || '').toLowerCase())) continue;
+    const label = formatHumanColumnLabel(col);
     const vals = Array.from(new Set(res.rows.map((r) => String(r[col] ?? '')).filter(Boolean)));
     if (vals.length >= 2 && vals.length <= 12) {
       hasFilter = true;
       const sel = document.createElement('select');
       sel.className = 'select-input compact-select';
-      sel.setAttribute('aria-label', `Filter ${col}`);
-      sel.appendChild(new Option(`${col}: All`, ''));
+      sel.setAttribute('aria-label', `Filter ${label}`);
+      sel.appendChild(new Option(`${label}: All`, ''));
       for (const v of vals.sort()) {
-        sel.appendChild(new Option(v.slice(0, 32), v));
+        sel.appendChild(new Option(v.slice(0, 36), v));
       }
       sel.value = state.sqlCatFilters[col] || '';
       sel.addEventListener('change', () => {
@@ -1198,15 +1396,40 @@ function renderSqlTable() {
     }
     return true;
   });
-  renderSimpleTable(container, res.columns, filteredRows);
+  renderSimpleTable(container, res.columns, filteredRows, 'No matching rows returned.');
 }
 
-function renderSimpleTable(container, columns, rows) {
+function formatReadableJsonValue(val) {
+  if (Array.isArray(val)) {
+    return val
+      .map((v) => (v && typeof v === 'object' ? v.title || v.text || v.id || Object.values(v)[0] : String(v)))
+      .filter(Boolean)
+      .join(', ');
+  }
+  if (val && typeof val === 'object') {
+    return Object.entries(val)
+      .filter(([, v]) => v != null && v !== '' && (!Array.isArray(v) || v.length > 0))
+      .slice(0, 5)
+      .map(([k, v]) => `${formatHumanColumnLabel(k)}: ${Array.isArray(v) ? v.join(', ') : v}`)
+      .join(' · ');
+  }
+  return String(val ?? '');
+}
+
+function isTimestampColumn(col, valStr) {
+  const c = String(col || '').toLowerCase();
+  if (/(created_at|updated_at|approved_at|last_failed_at|cooldown_until|cooldownuntil|time)$/.test(c)) {
+    return Boolean(valStr);
+  }
+  return /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(valStr);
+}
+
+function renderSimpleTable(container, columns, rows, emptyMessage = 'No records available.') {
   container.replaceChildren();
   if (!rows || rows.length === 0) {
     const p = document.createElement('p');
     p.className = 'muted-text';
-    p.textContent = 'No rows returned.';
+    p.textContent = emptyMessage;
     container.appendChild(p);
     return;
   }
@@ -1216,7 +1439,10 @@ function renderSimpleTable(container, columns, rows) {
   const hRow = document.createElement('tr');
   for (const col of columns) {
     const th = document.createElement('th');
-    th.textContent = col;
+    th.textContent = formatHumanColumnLabel(col);
+    if (['runs', 'models', 'version', 'failCount', 'fail_count', 'duration_ms', 'context', 'sort_order'].includes(col)) {
+      th.className = 'num-col';
+    }
     hRow.appendChild(th);
   }
   thead.appendChild(hRow);
@@ -1229,18 +1455,50 @@ function renderSimpleTable(container, columns, rows) {
       const val = row[col];
       if (val instanceof Node) {
         td.appendChild(val);
+      } else if (typeof val === 'boolean' || (col === 'ok' && (val === 0 || val === 1))) {
+        const boolVal = Boolean(val);
+        td.className = `status-cell status-label ${boolVal ? 'status-accepted' : 'status-danger'}`;
+        td.textContent = boolVal ? 'Yes' : 'No';
       } else if (typeof val === 'number') {
         td.className = 'num-col';
-        td.textContent = String(val);
+        td.textContent = col === 'duration_ms' ? formatDurationMs(val) : formatCount(val);
       } else if (val && typeof val === 'object') {
-        td.className = 'mono-nums';
-        td.textContent = JSON.stringify(val);
+        const readable = formatReadableJsonValue(val);
+        td.className = 'wrap-cell';
+        td.textContent = readable || '—';
       } else {
-        const str = val == null ? '' : String(val);
-        if (/^(ev-|wf-|trg-|opencode\/|nvidia\/|\d{4}-\d{2}-\d{2})/.test(str)) {
-          td.className = 'mono-nums';
+        let str = val == null ? '' : String(val);
+        if ((str.startsWith('{') && str.endsWith('}')) || (str.startsWith('[') && str.endsWith(']'))) {
+          try {
+            str = formatReadableJsonValue(JSON.parse(str));
+          } catch {
+            // Keep string as-is if not JSON
+          }
         }
-        td.textContent = str.length > 160 ? `${str.slice(0, 157)}...` : str;
+        if (!str) {
+          td.className = 'muted-text';
+          td.textContent = '—';
+        } else if (isTimestampColumn(col, str)) {
+          td.className = 'ts-cell';
+          td.textContent = formatCompactTimestamp(str);
+          td.title = formatLocalTimestamp(str);
+        } else if (/^(ev-|wf-|trg-)/.test(str) && str.length > 16) {
+          td.className = 'id-cell';
+          td.textContent = `${str.slice(0, 12)}…`;
+          td.title = str;
+        } else if (['status', 'old_status', 'new_status', 'state', 'outcome', 'event_type'].includes(col)) {
+          td.className = `status-cell status-label ${statusClass(str)}`;
+          td.textContent = str;
+        } else {
+          const cleaned = cleanEventTitle(str);
+          if (['title', 'summary', 'result_summary', 'heading_text', 'heading', 'detail', 'error', 'lastError'].includes(col)) {
+            td.className = 'wrap-cell';
+          } else if (['adr_id', 'clause_id', 'author_email', 'trigger_kind', 'section_kind', 'provider', 'key_preview'].includes(col)) {
+            td.className = 'id-cell';
+          }
+          td.textContent = cleaned.length > 160 ? `${cleaned.slice(0, 157)}…` : cleaned;
+          if (cleaned.length > 160) td.title = cleaned;
+        }
       }
       tr.appendChild(td);
     }
@@ -1260,6 +1518,7 @@ async function loadTelemetry() {
 function buildKeyActionButtons(k, activeCooldowns) {
   const wrap = document.createElement('div');
   wrap.className = 'table-row-actions';
+  const displayLabel = k.slotLabel || k.envName || k.slot;
 
   const isEnabled = k.enabled !== false;
   const toggleBtn = document.createElement('button');
@@ -1274,12 +1533,12 @@ function buildKeyActionButtons(k, activeCooldowns) {
         body: {
           enabled: !isEnabled,
           provider: k.provider,
-          slot_label: k.slotLabel || k.slot,
+          slot_label: displayLabel,
           fingerprint: k.fingerprint || '',
           masked_preview: k.maskedPreview || '',
         },
       });
-      showToast(`${isEnabled ? 'Disabled' : 'Enabled'} key slot ${k.slot}.`);
+      showToast(`${isEnabled ? 'Disabled' : 'Enabled'} API key "${displayLabel}".`);
       await loadTelemetry();
     } catch (err) {
       showToast(err.message, true);
@@ -1302,7 +1561,7 @@ function buildKeyActionButtons(k, activeCooldowns) {
           method: 'PATCH',
           body: { action: 'clear_cooldown' },
         });
-        showToast(`Cleared cooldowns for ${k.slot}.`);
+        showToast(`Cleared cooldowns for "${displayLabel}".`);
         await loadTelemetry();
       } catch (err) {
         showToast(err.message, true);
@@ -1324,7 +1583,7 @@ function buildKeyActionButtons(k, activeCooldowns) {
         await apiFetch(`/api/workbench/keys/${encodeURIComponent(k.slot)}`, {
           method: 'DELETE',
         });
-        showToast(`Removed managed key slot ${k.slot}.`);
+        showToast(`Removed API key "${displayLabel}".`);
         await loadTelemetry();
       } catch (err) {
         showToast(err.message, true);
@@ -1345,35 +1604,38 @@ function renderTelemetry() {
   const { catalog = {}, telemetry = {} } = data;
   const activeCooldowns = telemetry.activeCooldowns || [];
 
-  const allSlots = [
+  const allKeys = [
     ...(catalog.opencodeKeySlots || []).map((k) => ({
       provider: 'opencode',
       ...k,
+      label: k.slotLabel || k.envName || k.slot,
+      modelsForThisKey: k.freeModels || [],
       modelCount: (k.freeModels || []).length,
     })),
     ...(catalog.nvidiaKeySlots || []).map((k) => ({
       provider: 'nvidia',
       ...k,
+      label: k.slotLabel || k.envName || k.slot,
+      modelsForThisKey: k.chatModels || [],
       modelCount: (k.chatModels || []).length,
     })),
   ];
 
-  const keyRows = allSlots.map((k) => {
+  const keyRows = allKeys.map((k) => {
     const stateSpan = document.createElement('span');
     stateSpan.className = `status-label ${k.enabled !== false ? 'status-accepted' : 'status-proposed'}`;
-    stateSpan.textContent = k.enabled !== false ? 'enabled' : 'disabled';
+    stateSpan.textContent = k.enabled !== false ? 'Enabled' : 'Disabled';
 
-    const probeText =
-      k.enabled === false ? 'paused' : k.ok ? 'ready' : `error: ${k.error || 'probe failed'}`;
+    const healthText =
+      k.enabled === false ? 'Paused' : k.ok ? 'Ready' : `Error: ${k.error || 'Unavailable'}`;
 
     return {
-      provider: k.provider,
-      slot: k.slot,
-      label: k.slotLabel || k.envName || k.slot,
-      source: k.source || 'env',
-      key_preview: k.maskedPreview || k.fingerprint,
+      provider: formatProviderName(k.provider),
+      label: k.label,
+      source: k.source === 'managed' ? 'Managed' : 'Environment',
+      key_preview: k.maskedPreview || k.fingerprint || '—',
       state: stateSpan,
-      probe: probeText,
+      health: healthText,
       models: k.modelCount,
       actions: buildKeyActionButtons(k, activeCooldowns),
     };
@@ -1381,84 +1643,130 @@ function renderTelemetry() {
 
   renderSimpleTable(
     $('telemetry-keys-container'),
-    ['provider', 'slot', 'label', 'source', 'key_preview', 'state', 'probe', 'models', 'actions'],
-    keyRows
+    ['provider', 'label', 'source', 'key_preview', 'state', 'health', 'models', 'actions'],
+    keyRows,
+    'No API keys configured yet. Add an OpenCode or NVIDIA NIM key above.'
   );
 
-  // Read-only Model Catalog filtered
-  const provFilter = $('catalog-provider-filter').value;
-  const modFilter = $('catalog-modality-filter').value;
-  const statsMap = new Map((telemetry.modelStats || []).map((s) => [s.model, s]));
+  // Sync API Key filter dropdown (one option per configured API key)
+  const keyFilterSel = $('catalog-key-filter');
+  const prevKeyVal = keyFilterSel.value || 'all';
+  keyFilterSel.replaceChildren(new Option('All API Keys', 'all'));
+  for (const k of allKeys) {
+    keyFilterSel.appendChild(new Option(`${k.label} (${formatProviderName(k.provider)})`, k.slot));
+  }
+  const selectedKey = allKeys.some((k) => k.slot === prevKeyVal) ? prevKeyVal : 'all';
+  keyFilterSel.value = selectedKey;
 
+  const globalStatsMap = new Map((telemetry.modelStats || []).map((s) => [s.model, s]));
+  const byKeyStatsMap = new Map(
+    (telemetry.modelStatsByKey || []).map((s) => [`${s.keySlot}:${s.model}`, s])
+  );
+
+  const selectedKeyObj = selectedKey === 'all' ? null : allKeys.find((k) => k.slot === selectedKey) || null;
   const modelRows = [];
-  if (provFilter === 'all' || provFilter === 'opencode') {
+
+  const appendModelRow = (providerKey, modelId, meta, keyLabelText, statsObj) => {
+    const inputs = meta?.modalities?.input || ['text'];
+    const runs = statsObj?.runs ?? 0;
+    modelRows.push({
+      model: modelId,
+      provider: formatProviderName(providerKey),
+      key_label: keyLabelText,
+      modalities: inputs.join(', '),
+      context: meta?.contextLimit ? formatCount(meta.contextLimit) : '—',
+      runs,
+      success_rate: statsObj?.successRate != null ? `${Math.round(statsObj.successRate * 100)}%` : '—',
+      avg_latency_ms: formatDurationMs(statsObj?.avgDurationMs),
+    });
+  };
+
+  if (selectedKeyObj) {
+    if (selectedKeyObj.provider === 'opencode') {
+      const list =
+        selectedKeyObj.modelsForThisKey.length > 0
+          ? selectedKeyObj.modelsForThisKey
+          : catalog.freeOpenCodeModels || [];
+      for (const id of list) {
+        appendModelRow(
+          'opencode',
+          id,
+          catalog.freeOpenCodeMetadata?.[id],
+          selectedKeyObj.label,
+          byKeyStatsMap.get(`${selectedKeyObj.slot}:${id}`)
+        );
+      }
+    } else {
+      const list =
+        selectedKeyObj.modelsForThisKey.length > 0
+          ? selectedKeyObj.modelsForThisKey
+          : catalog.liveNvidiaChatModels || [];
+      for (const id of list) {
+        appendModelRow(
+          'nvidia',
+          id,
+          catalog.nvidiaModelMetadata?.[id],
+          selectedKeyObj.label,
+          byKeyStatsMap.get(`${selectedKeyObj.slot}:${id}`)
+        );
+      }
+    }
+  } else {
+    const ocLabels =
+      allKeys.filter((k) => k.provider === 'opencode').map((k) => k.label).join(', ') || 'No key configured';
     for (const id of catalog.freeOpenCodeModels || []) {
-      const m = catalog.freeOpenCodeMetadata?.[id] || {};
-      const inputs = m.modalities?.input || ['text'];
-      if (modFilter !== 'all' && !inputs.includes(modFilter)) continue;
-      const st = statsMap.get(id);
-      modelRows.push({
-        provider: 'opencode',
-        model: id,
-        modalities: inputs.join(', '),
-        context: m.contextLimit || '-',
-        runs: st?.runs ?? 0,
-        success_rate: st?.successRate != null ? `${Math.round(st.successRate * 100)}%` : 'untested',
-        avg_latency_ms: st?.avgDurationMs ?? '-',
-      });
+      appendModelRow('opencode', id, catalog.freeOpenCodeMetadata?.[id], ocLabels, globalStatsMap.get(id));
     }
-  }
-  if (provFilter === 'all' || provFilter === 'nvidia') {
+    const nvLabels =
+      allKeys.filter((k) => k.provider === 'nvidia').map((k) => k.label).join(', ') || 'No key configured';
     for (const id of catalog.liveNvidiaChatModels || []) {
-      const m = catalog.nvidiaModelMetadata?.[id] || {};
-      const inputs = m.modalities?.input || ['text'];
-      if (modFilter !== 'all' && !inputs.includes(modFilter)) continue;
-      const st = statsMap.get(id);
-      modelRows.push({
-        provider: 'nvidia',
-        model: id,
-        modalities: inputs.join(', '),
-        context: m.contextLimit || '-',
-        runs: st?.runs ?? 0,
-        success_rate: st?.successRate != null ? `${Math.round(st.successRate * 100)}%` : 'untested',
-        avg_latency_ms: st?.avgDurationMs ?? '-',
-      });
+      appendModelRow('nvidia', id, catalog.nvidiaModelMetadata?.[id], nvLabels, globalStatsMap.get(id));
     }
   }
+
   renderSimpleTable(
     $('telemetry-catalog-container'),
-    ['provider', 'model', 'modalities', 'context', 'runs', 'success_rate', 'avg_latency_ms'],
-    modelRows
+    ['model', 'provider', 'key_label', 'modalities', 'context', 'runs', 'success_rate', 'avg_latency_ms'],
+    modelRows,
+    'No models available for the selected API key.'
   );
 
   // Active Cooldowns & Recent Attempts
-  const coolRows = activeCooldowns.map((c) => ({
-    provider: c.provider,
-    keySlot: c.keySlot,
-    model: c.model,
-    kind: c.kind,
-    failCount: c.failCount,
-    cooldownUntil: formatLocalTimestamp(c.cooldownUntilIso),
-    lastError: c.lastError,
-  }));
   const coolContainer = $('telemetry-cooldowns-container');
-  if (coolRows.length > 0) {
+  if (activeCooldowns.length > 0) {
+    const coolRows = activeCooldowns.map((c) => ({
+      provider: formatProviderName(c.provider),
+      key_label: c.keyLabel || c.keySlot,
+      model: c.model,
+      kind: formatSectionKindLabel(c.kind || 'cooldown'),
+      failCount: c.failCount,
+      cooldownUntil: c.cooldownUntilIso,
+      lastError: c.lastError,
+    }));
     renderSimpleTable(
       coolContainer,
-      ['provider', 'keySlot', 'model', 'kind', 'failCount', 'cooldownUntil', 'lastError'],
+      ['provider', 'key_label', 'model', 'kind', 'failCount', 'cooldownUntil', 'lastError'],
       coolRows
     );
   } else {
-    const recent = (telemetry.recentRuns || []).slice(-12).reverse().map((r) => ({
-      time: formatLocalTimestamp(r.ts),
-      provider: r.provider,
-      slot: r.keySlot,
-      model: r.model,
-      outcome: r.ok ? 'success' : 'failed',
-      duration_ms: r.durationMs,
-      detail: r.error || 'completed',
-    }));
-    renderSimpleTable(coolContainer, ['time', 'provider', 'slot', 'model', 'outcome', 'duration_ms', 'detail'], recent);
+    const recent = (telemetry.recentRuns || [])
+      .slice(-15)
+      .reverse()
+      .map((r) => ({
+        time: r.ts,
+        provider: formatProviderName(r.provider),
+        key_label: r.keyLabel || r.keySlot,
+        model: r.model,
+        outcome: r.ok ? 'Succeeded' : 'Failed',
+        duration_ms: r.durationMs,
+        detail: r.error || 'Completed',
+      }));
+    renderSimpleTable(
+      coolContainer,
+      ['time', 'provider', 'key_label', 'model', 'outcome', 'duration_ms', 'detail'],
+      recent,
+      'No active rate-limit cooldowns or recorded model attempts yet.'
+    );
   }
 }
 
@@ -1697,18 +2005,19 @@ function bindEvents() {
   $('add-key-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const btn = $('btn-add-key');
+    const keyLabel = $('key-label-input').value.trim();
     try {
       btn.disabled = true;
-      const res = await apiFetch('/api/workbench/keys', {
+      await apiFetch('/api/workbench/keys', {
         method: 'POST',
         body: {
           provider: $('key-provider-select').value,
-          slot_label: $('key-label-input').value.trim(),
+          label: keyLabel,
           api_key: $('key-secret-input').value.trim(),
         },
       });
       $('add-key-form').reset();
-      showToast(`Added key slot ${res.slot_id} and probed model catalog.`);
+      showToast(`Added API key "${keyLabel}" and updated model catalog.`);
       await loadTelemetry();
     } catch (err) {
       showToast(err.message, true);
@@ -1717,8 +2026,7 @@ function bindEvents() {
     }
   });
 
-  $('catalog-provider-filter').addEventListener('change', renderTelemetry);
-  $('catalog-modality-filter').addEventListener('change', renderTelemetry);
+  $('catalog-key-filter').addEventListener('change', renderTelemetry);
 }
 
 bindEvents();

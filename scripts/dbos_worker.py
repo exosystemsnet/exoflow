@@ -381,9 +381,35 @@ def _init_schema():
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+                CREATE TABLE IF NOT EXISTS inference_runs (
+                    run_id TEXT PRIMARY KEY,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    provider TEXT NOT NULL,
+                    key_slot TEXT NOT NULL,
+                    key_label TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL,
+                    ok BOOLEAN NOT NULL,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    exit_code INTEGER,
+                    error TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS inference_cooldowns (
+                    cooldown_key TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    key_slot TEXT NOT NULL,
+                    key_label TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    deprecated BOOLEAN NOT NULL DEFAULT FALSE,
+                    fail_count INTEGER NOT NULL DEFAULT 1,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    last_failed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    cooldown_until_ms BIGINT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_session_events_tsv ON session_events USING GIN (search_tsv);
                 CREATE INDEX IF NOT EXISTS idx_session_events_created ON session_events (created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_adr_clauses_adr ON adr_clauses (adr_id, sort_order);
+                CREATE INDEX IF NOT EXISTS idx_inference_runs_created ON inference_runs (created_at DESC);
 
                 CREATE OR REPLACE FUNCTION exoflow_adr_clause_notify() RETURNS TRIGGER AS $$
                 DECLARE
@@ -541,6 +567,32 @@ def _init_schema():
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS inference_runs (
+                    run_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    key_slot TEXT NOT NULL,
+                    key_label TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL,
+                    ok INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    exit_code INTEGER,
+                    error TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS inference_cooldowns (
+                    cooldown_key TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    key_slot TEXT NOT NULL,
+                    key_label TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    deprecated INTEGER NOT NULL DEFAULT 0,
+                    fail_count INTEGER NOT NULL DEFAULT 1,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    last_failed_at TEXT NOT NULL,
+                    cooldown_until_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_inference_runs_created ON inference_runs (created_at DESC);
                 CREATE VIRTUAL TABLE IF NOT EXISTS session_events_fts USING fts5(
                     event_id UNINDEXED,
                     title,
@@ -943,6 +995,10 @@ def dbos_step_persist_session_event(event: dict) -> dict:
     event_id = event.get("event_id") or f"ev-{uuid.uuid4().hex[:16]}"
     now = event.get("created_at") or utc_now_iso()
     metadata = dict(event.get("metadata") or {})
+    if "prompt" in metadata and "userPrompt" not in metadata:
+        metadata["userPrompt"] = metadata.pop("prompt")
+    if isinstance(metadata.get("decisions"), str):
+        metadata["decisions"] = [metadata["decisions"]] if metadata["decisions"].strip() else []
     if "openQuestions" in metadata:
         metadata["openQuestions"] = _normalize_open_questions(metadata["openQuestions"])
 
@@ -950,14 +1006,27 @@ def dbos_step_persist_session_event(event: dict) -> dict:
     meta_json = json.dumps(metadata)
     clean_title = _clean_event_title(event.get("title") or "Untitled event")
     wf_id = DBOS.workflow_id or event.get("dbos_workflow_id") or ""
+    do_upsert = bool(event.get("upsert"))
 
     if DB_ENGINE == "postgres":
-        _execute(
+        conflict_clause = (
             """
+            ON CONFLICT (event_id) DO UPDATE SET
+                title = EXCLUDED.title,
+                summary = EXCLUDED.summary,
+                files_changed_json = EXCLUDED.files_changed_json,
+                adr_id = EXCLUDED.adr_id,
+                metadata_json = EXCLUDED.metadata_json
+            """
+            if do_upsert
+            else "ON CONFLICT (event_id) DO NOTHING"
+        )
+        _execute(
+            f"""
             INSERT INTO session_events
                 (event_id, created_at, repo_id, branch, visibility, author_email, event_type, title, summary, files_changed_json, adr_id, metadata_json, dbos_workflow_id)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb, %s)
-            ON CONFLICT (event_id) DO NOTHING
+            {conflict_clause}
             """,
             (
                 event_id,
@@ -979,28 +1048,59 @@ def dbos_step_persist_session_event(event: dict) -> dict:
         with SQLITE_LOCK:
             conn = _get_sqlite_conn()
             try:
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO session_events
-                        (event_id, created_at, repo_id, branch, visibility, author_email, event_type, title, summary, files_changed_json, adr_id, metadata_json, dbos_workflow_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        event_id,
-                        now,
-                        event.get("repo_id") or "exosystemsnet/exoflow",
-                        event.get("branch") or "main",
-                        event.get("visibility") or "shared",
-                        event.get("author_email") or "exosystemsnet@gmail.com",
-                        event.get("event_type") or "work",
-                        clean_title,
-                        event.get("summary") or "",
-                        files_json,
-                        event.get("adr_id"),
-                        meta_json,
-                        wf_id,
-                    ),
-                )
+                if do_upsert:
+                    conn.execute(
+                        """
+                        INSERT INTO session_events
+                            (event_id, created_at, repo_id, branch, visibility, author_email, event_type, title, summary, files_changed_json, adr_id, metadata_json, dbos_workflow_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (event_id) DO UPDATE SET
+                            title = excluded.title,
+                            summary = excluded.summary,
+                            files_changed_json = excluded.files_changed_json,
+                            adr_id = excluded.adr_id,
+                            metadata_json = excluded.metadata_json
+                        """,
+                        (
+                            event_id,
+                            now,
+                            event.get("repo_id") or "exosystemsnet/exoflow",
+                            event.get("branch") or "main",
+                            event.get("visibility") or "shared",
+                            event.get("author_email") or "exosystemsnet@gmail.com",
+                            event.get("event_type") or "work",
+                            clean_title,
+                            event.get("summary") or "",
+                            files_json,
+                            event.get("adr_id"),
+                            meta_json,
+                            wf_id,
+                        ),
+                    )
+                    conn.execute("DELETE FROM session_events_fts WHERE event_id = ?", (event_id,))
+                else:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO session_events
+                            (event_id, created_at, repo_id, branch, visibility, author_email, event_type, title, summary, files_changed_json, adr_id, metadata_json, dbos_workflow_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            event_id,
+                            now,
+                            event.get("repo_id") or "exosystemsnet/exoflow",
+                            event.get("branch") or "main",
+                            event.get("visibility") or "shared",
+                            event.get("author_email") or "exosystemsnet@gmail.com",
+                            event.get("event_type") or "work",
+                            clean_title,
+                            event.get("summary") or "",
+                            files_json,
+                            event.get("adr_id"),
+                            meta_json,
+                            wf_id,
+                        ),
+                    )
                 conn.execute(
                     "INSERT INTO session_events_fts (event_id, title, summary, adr_id, files_changed_json, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
                     (
@@ -1910,7 +2010,240 @@ def delete_provider_key_slot(payload: dict) -> dict:
         else "DELETE FROM provider_key_slots WHERE slot_id = ?",
         (slot_id,),
     )
+    clear_key_cooldowns({"keySlot": slot_id})
     return {"ok": True, "slot_id": slot_id}
+
+
+def record_telemetry_run(payload: dict) -> dict:
+    run_id = str(payload.get("run_id") or f"run-{uuid.uuid4().hex[:16]}")
+    now = str(payload.get("ts") or utc_now_iso())
+    provider = str(payload.get("provider") or "opencode").strip().lower()
+    key_slot = str(payload.get("keySlot") or "").strip()
+    key_label = str(payload.get("keyLabel") or payload.get("envName") or key_slot).strip()
+    model = str(payload.get("model") or "").strip()
+    ok = bool(payload.get("ok"))
+    duration_ms = max(0, int(payload.get("durationMs") or 0))
+    exit_code = payload.get("exitCode")
+    if exit_code is not None:
+        exit_code = int(exit_code)
+    error = str(payload.get("error") or "")[:500]
+
+    if model:
+        if DB_ENGINE == "postgres":
+            _execute(
+                """
+                INSERT INTO inference_runs
+                    (run_id, created_at, provider, key_slot, key_label, model, ok, duration_ms, exit_code, error)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (run_id) DO NOTHING
+                """,
+                (run_id, now, provider, key_slot, key_label, model, ok, duration_ms, exit_code, error),
+            )
+            if ok:
+                _execute(
+                    "DELETE FROM inference_cooldowns WHERE cooldown_key IN (%s, %s)",
+                    (f"{provider}:{key_slot}:{model}", f"{provider}:{key_slot}:*"),
+                )
+            elif isinstance(payload.get("cooldown"), dict):
+                cd = payload["cooldown"]
+                ck = f"{provider}:{key_slot}:{cd.get('model') or model}"
+                _execute(
+                    """
+                    INSERT INTO inference_cooldowns
+                        (cooldown_key, provider, key_slot, key_label, model, kind, deprecated, fail_count, last_error, last_failed_at, cooldown_until_ms)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s)
+                    ON CONFLICT (cooldown_key) DO UPDATE SET
+                        key_label = EXCLUDED.key_label,
+                        kind = EXCLUDED.kind,
+                        deprecated = EXCLUDED.deprecated,
+                        fail_count = inference_cooldowns.fail_count + 1,
+                        last_error = EXCLUDED.last_error,
+                        last_failed_at = EXCLUDED.last_failed_at,
+                        cooldown_until_ms = EXCLUDED.cooldown_until_ms
+                    """,
+                    (
+                        ck,
+                        provider,
+                        key_slot,
+                        key_label,
+                        str(cd.get("model") or model),
+                        str(cd.get("kind") or "error"),
+                        bool(cd.get("deprecated")),
+                        str(cd.get("lastError") or error)[:300],
+                        str(cd.get("lastFailedAt") or now),
+                        int(cd.get("cooldownUntil") or int(datetime.now(timezone.utc).timestamp() * 1000) + 90000),
+                    ),
+                )
+        else:
+            _execute(
+                """
+                INSERT OR IGNORE INTO inference_runs
+                    (run_id, created_at, provider, key_slot, key_label, model, ok, duration_ms, exit_code, error)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, now, provider, key_slot, key_label, model, 1 if ok else 0, duration_ms, exit_code, error),
+            )
+            if ok:
+                _execute(
+                    "DELETE FROM inference_cooldowns WHERE cooldown_key IN (?, ?)",
+                    (f"{provider}:{key_slot}:{model}", f"{provider}:{key_slot}:*"),
+                )
+            elif isinstance(payload.get("cooldown"), dict):
+                cd = payload["cooldown"]
+                ck = f"{provider}:{key_slot}:{cd.get('model') or model}"
+                _execute(
+                    """
+                    INSERT INTO inference_cooldowns
+                        (cooldown_key, provider, key_slot, key_label, model, kind, deprecated, fail_count, last_error, last_failed_at, cooldown_until_ms)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                    ON CONFLICT (cooldown_key) DO UPDATE SET
+                        key_label = excluded.key_label,
+                        kind = excluded.kind,
+                        deprecated = excluded.deprecated,
+                        fail_count = inference_cooldowns.fail_count + 1,
+                        last_error = excluded.last_error,
+                        last_failed_at = excluded.last_failed_at,
+                        cooldown_until_ms = excluded.cooldown_until_ms
+                    """,
+                    (
+                        ck,
+                        provider,
+                        key_slot,
+                        key_label,
+                        str(cd.get("model") or model),
+                        str(cd.get("kind") or "error"),
+                        1 if cd.get("deprecated") else 0,
+                        str(cd.get("lastError") or error)[:300],
+                        str(cd.get("lastFailedAt") or now),
+                        int(cd.get("cooldownUntil") or int(datetime.now(timezone.utc).timestamp() * 1000) + 90000),
+                    ),
+                )
+    return {"ok": True, "run_id": run_id}
+
+
+def _aggregate_stats(rows: list[dict], by_key: bool = False) -> list[dict]:
+    buckets = {}
+    for r in rows:
+        model = r.get("model")
+        if not model:
+            continue
+        provider = r.get("provider") or "unknown"
+        key_slot = r.get("key_slot") or ""
+        key_label = r.get("key_label") or key_slot
+        bkey = f"{provider}:{key_slot}:{model}" if by_key else f"{provider}:{model}"
+        entry = buckets.get(bkey)
+        if not entry:
+            entry = {
+                "provider": provider,
+                "model": model,
+                **({"keySlot": key_slot, "keyLabel": key_label} if by_key else {}),
+                "runs": 0,
+                "successes": 0,
+                "failures": 0,
+                "totalDurationMs": 0,
+                "maxDurationMs": 0,
+                "lastRunAt": None,
+                "lastError": None,
+            }
+            buckets[bkey] = entry
+        entry["runs"] += 1
+        if r.get("ok"):
+            entry["successes"] += 1
+        else:
+            entry["failures"] += 1
+            if not entry["lastError"] and r.get("error"):
+                entry["lastError"] = r["error"]
+        dur = int(r.get("duration_ms") or 0)
+        entry["totalDurationMs"] += dur
+        if dur > entry["maxDurationMs"]:
+            entry["maxDurationMs"] = dur
+        if not entry["lastRunAt"]:
+            entry["lastRunAt"] = str(r.get("created_at") or "")
+
+    out = []
+    for e in buckets.values():
+        out.append({
+            "provider": e["provider"],
+            "model": e["model"],
+            **({"keySlot": e["keySlot"], "keyLabel": e["keyLabel"]} if by_key else {}),
+            "runs": e["runs"],
+            "successes": e["successes"],
+            "failures": e["failures"],
+            "successRate": round(e["successes"] / e["runs"], 3) if e["runs"] > 0 else None,
+            "avgDurationMs": round(e["totalDurationMs"] / e["runs"]) if e["runs"] > 0 else None,
+            "maxDurationMs": e["maxDurationMs"],
+            "lastRunAt": e["lastRunAt"],
+            "lastError": e["lastError"],
+        })
+    return out
+
+
+def get_telemetry_summary() -> dict:
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    run_rows = _query_all("SELECT * FROM inference_runs ORDER BY created_at DESC LIMIT 500")
+    cd_rows = _query_all(
+        "SELECT * FROM inference_cooldowns WHERE cooldown_until_ms > %s ORDER BY cooldown_until_ms ASC"
+        if DB_ENGINE == "postgres"
+        else "SELECT * FROM inference_cooldowns WHERE cooldown_until_ms > ? ORDER BY cooldown_until_ms ASC",
+        (now_ms,),
+    )
+    active_cooldowns = []
+    for c in cd_rows:
+        until_ms = int(c["cooldown_until_ms"])
+        active_cooldowns.append({
+            "provider": c["provider"],
+            "keySlot": c["key_slot"],
+            "keyLabel": c.get("key_label") or c["key_slot"],
+            "model": c["model"],
+            "kind": c["kind"],
+            "deprecated": bool(c.get("deprecated")),
+            "failCount": int(c.get("fail_count") or 1),
+            "lastError": c.get("last_error") or "",
+            "lastFailedAt": str(c.get("last_failed_at") or ""),
+            "cooldownUntil": until_ms,
+            "cooldownUntilIso": datetime.fromtimestamp(until_ms / 1000.0, tz=timezone.utc).isoformat(),
+        })
+    recent_runs = []
+    for r in reversed(run_rows[:50]):
+        recent_runs.append({
+            "ts": str(r["created_at"]),
+            "eventType": "attempt",
+            "provider": r["provider"],
+            "keySlot": r["key_slot"],
+            "keyLabel": r.get("key_label") or r["key_slot"],
+            "model": r["model"],
+            "ok": bool(r["ok"]),
+            "durationMs": int(r.get("duration_ms") or 0),
+            "exitCode": r.get("exit_code"),
+            "error": r.get("error") or None,
+        })
+    return {
+        "ok": True,
+        "engine": DB_ENGINE,
+        "activeCooldowns": active_cooldowns,
+        "modelStats": _aggregate_stats(run_rows, by_key=False),
+        "modelStatsByKey": _aggregate_stats(run_rows, by_key=True),
+        "recentRuns": recent_runs,
+    }
+
+
+def clear_key_cooldowns(payload: dict) -> dict:
+    key_slot = str(payload.get("keySlot") or payload.get("slot_id") or "").strip()
+    if not key_slot:
+        raise ValueError("keySlot is required")
+    existing = _query_all(
+        "SELECT cooldown_key FROM inference_cooldowns WHERE key_slot = %s"
+        if DB_ENGINE == "postgres"
+        else "SELECT cooldown_key FROM inference_cooldowns WHERE key_slot = ?",
+        (key_slot,),
+    )
+    _execute(
+        "DELETE FROM inference_cooldowns WHERE key_slot = %s"
+        if DB_ENGINE == "postgres"
+        else "DELETE FROM inference_cooldowns WHERE key_slot = ?",
+        (key_slot,),
+    )
+    return {"ok": True, "slot_id": key_slot, "cleared": len(existing)}
 
 
 class WorkerHandler(BaseHTTPRequestHandler):
@@ -1989,6 +2322,9 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 return
             if path == "/keys/pool":
                 self._send_json(200, list_provider_key_slots(include_encrypted=True))
+                return
+            if path == "/telemetry/summary":
+                self._send_json(200, get_telemetry_summary())
                 return
             self._send_json(404, {"ok": False, "error": "Unknown GET route"})
         except Exception as exc:
@@ -2099,6 +2435,12 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 return
             if path == "/keys/delete":
                 self._send_json(200, delete_provider_key_slot(body))
+                return
+            if path == "/telemetry/run":
+                self._send_json(201, record_telemetry_run(body))
+                return
+            if path == "/telemetry/cooldown/clear":
+                self._send_json(200, clear_key_cooldowns(body))
                 return
             self._send_json(404, {"ok": False, "error": "Unknown POST route"})
         except ValueError as exc:
