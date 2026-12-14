@@ -16,65 +16,60 @@ tags:
   - p2p
 ---
 
-# 002. Decentralized P2P Architecture, Rust/Leptos WASM Runtime & Local CLI Execution Toggle
+# 002. Decentralized P2P Architecture, Rust/Leptos WASM Runtime & Local Execution Toggle
 
 ## Context and Problem Statement
 
-Inspired by Cole Medin's Factory, Archon orchestrator, 2nd Brain context provisioning, and performance telemetry—yet intentionally departing from centralized single-machine TypeScript tooling—ExoFlow must present the collective mind of a collaborating engineering team on a project while letting each developer manage multiple projects in one UI. Users need offline-capable personal knowledge (`EndoNous`) synced across devices, shared team knowledge (`ExoNous`) always available for cross-project indexing, and the choice to run droids either on `exoflow.exosystems.net` or locally on their own workstation.
+ExoFlow must present the collective engineering memory of a team while enabling individual developers to manage multiple projects seamlessly. Developers require offline-capable personal knowledge (`EndoNous`) that survives browser resets, always-available team memory (`ExoNous`) for cross-project indexing, and flexibility to run workers either on the hosted instance or locally on their own workstation.
 
 ## Decision Drivers
 
-* Compile ExoFlow and ExoDroid idiomatically in Rust + Leptos (delivered as a WASM browser app with SSR/hydration), built exclusively in GitHub Actions rather than inside AI Studio.
-* Decentralize peer identity and knowledge storage using `did:peer:4`, `iroh`, `willow25`, and `meadowcap`.
-* Ensure `EndoNous` survives browser cache clears by syncing automatically to `endonous.db` on `exoflow.exosystems.net` under `did:peer:4`, while keeping `ExoNous` (`exonous.db`) online on `exoflow.exosystems.net` for cross-project full-text indexing and collective memory.
-* Support a per-project toggle between **Instance Execution** (`exoflow.exosystems.net`) and **Local Execution** (developer workstation CLI) without losing active workflows when browser tabs close.
+* Build ExoFlow and its worker runtime idiomatically in Rust and Leptos (WASM client with SSR hydration), compiled exclusively in CI pipelines.
+* Decentralize peer identity and memory synchronization using `did:peer:4`, `iroh`, `willow25`, and `meadowcap`.
+* Restore `EndoNous` automatically across devices after browser storage resets while keeping `ExoNous` online for collective indexing.
+* Support a per-project toggle between **Instance Execution** and offline-capable **Local Execution**.
 
 ## Considered Options
 
-* **Option 1: Centralized web app + Postgres-only storage** — Host all user and team data strictly in centralized SQL tables without `iroh`, `willow25`, or a local CLI runner.
-* **Option 2: Leptos WASM + Self-Hosted `iroh-relay` & `willow25` Stores + Native Local CLI Toggle** — Deliver ExoFlow as a Leptos WASM app speaking `iroh` (relay-only mode in browser) and `willow25`/`meadowcap` under `did:peer:4`, backed by `exoflow.exosystems.net` (`iroh-relay`, `exonous.db`, `endonous.db`, Neon Postgres) and an optional native Rust CLI companion.
+* **Option 1: Centralized server storage only** — Store all personal and shared workspace knowledge exclusively in centralized relational tables without P2P protocols or a local CLI runner.
+* **Option 2: Leptos WASM + Self-Hosted P2P Relay/Namespaces + Local CLI Toggle** — Pair Rust/Leptos WASM peers speaking `iroh`, `willow25`, and `meadowcap` under `did:peer:4` with the hosted synchronization hub, **Primary Relational Store**, and an optional native workstation CLI.
 
 ## Decision Outcome
 
-Chosen option: **Option 2 (Leptos WASM + Self-Hosted `iroh-relay` & `willow25` Stores + Native Local CLI Toggle)**, because it preserves browser local-first ownership, keeps `exonous.db` and `endonous.db` syncable when peers go offline, and lets developers offload droid execution to their own workstation seamlessly.
+Chosen option: **Option 2 (Leptos WASM + Self-Hosted P2P Relay/Namespaces + Local CLI Toggle)**.
 
 ### Architectural Design
 
-1. **Repository & Ownership**:
-   * Canonical repository: `https://github.com/exosystemsnet/exoflow` under primary account `exosystemsnet@gmail.com`.
-   * Idiomatic Rust workspace layout (`crates/app`, `crates/frontend`, `crates/server`, `crates/cli`) with shared domain models and strict `ssr` / `hydrate` feature parity.
-2. **Identity (`did:peer:4`), P2P Sync (`iroh` + `willow25`) & Meadowcap Blind Indexing**:
-   * Users authenticate into a `did:peer:4` cryptographic identity (short-form SHA-256 hash + long-form multikey genesis document with Ed25519 signing and X25519 key agreement).
-   * `exoflow.exosystems.net` runs a self-hosted `iroh-relay` (bridging browser WASM peers over HTTPS/WebSocket with end-to-end encryption) plus always-on Willow25 peers for **`exonous.db`** (shared hub store) and **`endonous.db`** (user-partitioned subspaces governed by `meadowcap` capabilities).
-   * **Meadowcap Blind Indexing & Ephemeral Capability Leases**: Encrypted `EndoNous` entries stored on `exoflow.exosystems.net` attach capability-scoped metadata and keyed blind-index path/tag tokens (`namespace`, `subspace`, blinded path prefix, `timestamp_us`, `payload_digest`), allowing the instance to index, match, and reconcile slices blindly without holding decryption keys—while enabling time-bounded, path-scoped **least-privilege leases** (e.g., granting a temporary droid or collaborator access strictly to `/workflows/<id>/*` until expiry) without exposing the rest of `EndoNous`.
-   * In the browser, Leptos WASM runs an `iroh` client peer (`default-features = false` for `wasm32-unknown-unknown`) storing the local `EndoNous` replica in browser OPFS/IndexedDB and syncing automatically to `exoflow.exosystems.net` so clearing browser data or switching machines restores `EndoNous` upon `did:peer:4` sign-in.
-3. **Per-Project Execution Mode Toggle (`Instance` vs. `Local CLI`)**:
-   * **Online / Instance Execution (Default)**: Droids execute directly on `exoflow.exosystems.net`. If the developer runs the native ExoFlow CLI on their workstation, the CLI operates as a passive `iroh` + `willow25` peer keeping their on-disk `endonous.db` file synced.
-   * **Local Execution**: Droids execute via the native ExoFlow CLI on the developer's workstation (with direct access to local `endonous.db`, local git working trees, local MCPs, and the developer's Profile API keys). Closing the browser tab does not interrupt local droids; reopening the browser reconnects immediately to the CLI/server stream.
-   * **Offline-Capable Local Queue (Option A)**: While running in Local Execution without connectivity, the CLI records durable checkpoints into a local SQLite queue and flushes them to `exoflow.exosystems.net` (DBOS + Neon PostgreSQL) once reconnected.
-4. **Neon PostgreSQL Role**:
-   * Neon PostgreSQL stores DBOS durable workflow state, `AGENTS.md`, auth/collaborator profiles, ADR records, notification queues, and `willow_*`-aligned index metadata where SQL querying and `PgListener` SSE are required.
+1. **Identity, P2P Sync & Blind Indexing**:
+   * Users authenticate under `did:peer:4` identities across a self-hosted `iroh` relay and always-on `willow25` peers for **Shared Memory Store** (`ExoNous`) and capability-partitioned **Personal Memory Store** (`EndoNous`).
+   * **Blind Indexing & Ephemeral Leases**: Encrypted `EndoNous` slices carry keyed blind-index metadata under `meadowcap` so the hosted instance matches and replicates slices without decryption keys and supports time-bounded, path-scoped least-privilege worker leases.
+   * Browser clients persist local `EndoNous` replicas in browser storage and restore state automatically on identity sign-in.
+2. **Per-Project Execution Mode Toggle**:
+   * **Instance Execution (Default)**: Workers execute on the hosted instance while any running workstation CLI acts as a passive `iroh`/`willow25` replica.
+   * **Local Execution**: Workers execute via the native CLI on the developer's workstation with local access to `EndoNous`, working trees, and personal credentials, persisting across browser tab closes.
+   * **Offline Local Checkpoint Queue**: When disconnected in Local Execution, the CLI queues checkpoints in an **Embedded Local Store** and flushes them to the **Durable Workflow Engine** and **Primary Relational Store** on reconnect.
+3. **Primary Relational Store Role**:
+   * Stores durable workflow state, agent charters, identity profiles, ADR records, notification queues, and relational index metadata requiring transactional SQL and real-time notifications.
 
 ### Consequences
 
-* Good, because browsers participate directly as encrypted `iroh` + `willow25` peers without third-party relay dependencies or unrecoverable browser-storage loss.
-* Good, because developers can switch any project between server-hosted droids and offline-capable local CLI execution without changing workflows.
-* Bad, because offline local droid runs introduce delayed checkpoint reconciliation into central DBOS until connectivity resumes.
+* Good, because browsers act as encrypted P2P peers with seamless cross-device `EndoNous` recovery and optional workstation execution.
+* Bad, because offline local execution introduces delayed checkpoint reconciliation until network connectivity resumes.
 
 ### Approval Notes
 
-* **Approved (2026-12-12):** Owner approved ADR-002 establishing the Rust/Leptos WASM + `iroh` + `willow25`/`meadowcap` + Local CLI architecture.
+* **Approved (2026-12-12):** Owner approved the Rust/Leptos WASM, `iroh`/`willow25`/`meadowcap`, and Local CLI architecture.
 
 ### Confirmation
 
-* Verified by Rust workspace compilation in GitHub Actions (`cargo check` for server SSR and `wasm32-unknown-unknown` WASM frontend, `cargo test`), live `iroh-relay` handshake between WASM client and `exoflow.exosystems.net`, and end-to-end `willow25` sync recovery after browser storage reset.
+* Verified by CI Rust workspace SSR/WASM builds, live relay handshakes between browser peers and the hosted hub, and `EndoNous` recovery after browser storage reset.
 
 ## Pros and Cons of the Options
 
-### Option 1: Centralized web app + Postgres-only storage
-* Good, because single-database queries require no peer reconciliation.
-* Bad, because it abandons decentralized P2P ownership, `willow25` subspace capabilities, and offline local CLI execution.
+### Option 1: Centralized server storage only
+* Good, because centralized SQL queries require no peer synchronization.
+* Bad, because it sacrifices P2P data ownership, capability-scoped subspaces, and offline local execution.
 
-### Option 2: Leptos WASM + Self-Hosted `iroh-relay` & `willow25` Stores + Native Local CLI Toggle
-* Good, because it satisfies P2P ownership, browser recovery, server-side `ExoNous` indexing, and local workstation execution in one unified model.
-* Bad, because browser WASM cannot host an `iroh` relay itself, requiring `exoflow.exosystems.net` to operate the relay and hub peer.
+### Option 2: Leptos WASM + Self-Hosted P2P Relay/Namespaces + Local CLI Toggle
+* Good, because it unifies local-first P2P ownership, team memory indexing, and local workstation execution.
+* Bad, because browser constraints require operating a hosted relay and hub peer.

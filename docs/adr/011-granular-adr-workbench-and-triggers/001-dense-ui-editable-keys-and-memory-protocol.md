@@ -9,76 +9,74 @@ type: "architecture"
 tags:
   - adr-workbench
   - ui-density
-  - sql-workbench
-  - key-management
-  - dbos-memory
+  - query-workbench
+  - key-first-identity
+  - context-recovery
   - cross-agent-review
 ---
 
-# 011-001. Space-Efficient Single-Line UI, Editable Key Management, Mandatory Keyed Telemetry & DBOS Memory Protocol
+# 011-001. Dense Single-Line UI, Key-First Editable Credentials & Context/Audit Governance
 
 ## Context and Problem Statement
 
-An independent cross-agent audit (`opencode/deepseek-v4.1-flash-free` and `nvidia/nvidia/nemotron-3.5-lightning-30b-a3b`) and direct UI inspection of the [ADR-011](../011-granular-adr-workbench-and-triggers.md) Workbench identified several operational and ergonomic defects:
+Inspection of the [ADR-011](../011-granular-adr-workbench-and-triggers.md) Workbench and an independent peer review surfaced five structural usability and operational gaps:
 
-1. Collapsed ADR clause rows wrap section metadata (`status`, `section`, `version`) onto a second stacked row despite abundant unused horizontal space beside each clause title, while short table transitions (`accepted -> accepted`) wrap vertically across three lines and raw identifiers (`010.confirmation`, `clause_approved`, `postgres`, `sqlite`) leak into UI headers and status lines.
-2. SQL Workbench preset buttons lose active selection state after execution and display internal database engine branding instead of the active preset query name.
-3. The Model Catalog repeats a redundant `Provider` column alongside model IDs and API key labels.
-4. A 24-hour catalog cache file (`/tmp/exoflow-telemetry/catalog.json`) fails to invalidate when environment or managed key pools change—hiding configured keys (`OPENCODE_API_KEY`, `OPENCODE_API_KEY_2`, `NVIDIA_API_KEY`) behind stale snapshots—while anonymous unkeyed OpenCode execution (`opencode_anon`) bypasses per-account tracking and the API Keys table lacks inline editing controls.
-5. Session context recovery (`/internal/session/context`) and structured turn-start/turn-end DBOS capture with model attribution (`Excalidraw-rs` Rule 26 pattern) are not yet wired into orchestrator workflows or paired with an independent cross-agent verification gate.
+1. Collapsed ADR clause rows stack status and version metadata onto a second vertical line despite wide unused horizontal space, while compact table columns wrap short transitions across multiple lines and leak raw mechanical identifiers and storage engine branding.
+2. Diagnostic query preset controls lose active selection state after execution and surface internal storage engine labels instead of the selected preset name.
+3. The Model Catalog duplicates a redundant vendor column instead of surfacing ExoFlow's key-first service model—tracking each **Service Credential Account** primarily by key identity and secondarily by upstream adapter—while stale snapshot caching masks newly configured keys, unkeyed anonymous execution bypasses key tracking, and credential rows lack inline editing.
+4. Orchestrator sessions and post-compaction resumes require enforced turn-start context hydration, structured per-turn session capture, and independent cross-agent review gates where implementer and verifier models remain distinct.
 
 ## Decision Drivers
 
-* **Human-Oriented Space Efficiency**: Eliminate gratuitous multi-line wrapping in collapsed ADR clause cards and compact table columns (`Transition`, `Status`, timestamps) by utilizing full horizontal row width so users scan more records without unnecessary vertical scrolling.
-* **Zero Internal Engine Branding or Raw Slugs**: Remove internal database engine names (`postgres`, `sqlite`) and raw `snake_case`/dotted mechanical identifiers from every UI status line, table cell, dropdown option, and exported summary.
-* **SQL Workbench Clarity**: Keep the clicked preset query visually active until manually modified and display its human-friendly name to the left of the returned row count.
-* **Mandatory Keyed Execution & Live Editable Key Pool**: Never execute OpenCode or any provider model without an active API key; automatically invalidate catalog caches whenever resolved key fingerprints change; expose inline **Edit** actions for key labels and managed key secrets; remove the redundant `Provider` column from Model Catalog.
-* **Mandatory DBOS Memory Recovery, Detailed Turn Capture & Cross-Agent Verification**: Require pre-turn `/internal/session/context` retrieval, per-turn structured DBOS `session_events` persistence (including user prompts, corrections, rules, decisions, changed files, and model attribution), and independent model cross-review (`implementer != reviewer`).
+* Eliminate unnecessary vertical scrolling through dense single-line collapsed rows and non-wrapping compact table cells using full horizontal width.
+* Remove all internal storage engine branding and raw mechanical identifiers or slugs from every UI surface and exported summary.
+* Preserve active selection state on diagnostic query preset controls alongside the active preset title.
+* Enforce **key-first, adapter-second** identity across credential management and model routing: eliminate anonymous unkeyed execution, invalidate cached catalogs whenever credential pool fingerprints change, and allow inline credential editing.
+* Guarantee memory continuity and verification rigor through mandatory turn-start context recovery, structured per-turn capture via the **Durable Workflow Engine**, and independent peer cross-review.
 
 ## Considered Options
 
-* **Option 1: Keep multi-line clause rows, stale TTL caching, and unattributed orchestration** — Leave existing Workbench layout, passive 24-hour file cache, anonymous key fallback, and manual turn logging in place.
-* **Option 2: Enforce Single-Line Human-Oriented UI, Live Key-Fingerprinted Editable Pool, Mandatory Keyed Execution & Dual-Agent DBOS Memory Protocol** — Tighten layout density across clauses and tables, maintain active SQL preset selection cleanly, enforce live key-pool validation and inline editing without unkeyed fallbacks, and formalize DBOS memory recovery and cross-agent review attribution.
+* **Option 1: Keep stacked clause layouts, passive snapshot caching, unkeyed fallback, and ad-hoc verification** — Retain existing spacing, time-only cache invalidation, anonymous execution fallback, and optional session context calls.
+* **Option 2: Enforce Single-Line Dense UI, Key-First Live Editable Pool & Mandatory Context/Audit Protocol** — Tighten collapsed rows and tables to single horizontal lines, track active query presets cleanly, enforce key-first live catalog invalidation and inline credential editing without anonymous execution, and require turn-start memory hydration plus independent peer verification.
 
 ## Decision Outcome
 
-Chosen option: **Option 2 (Enforce Single-Line Human-Oriented UI, Live Key-Fingerprinted Editable Pool, Mandatory Keyed Execution & Dual-Agent DBOS Memory Protocol)**, because it eliminates avoidable vertical scrolling, removes internal implementation leaks, ensures every model invocation tracks cleanly to an account key, and guarantees durable memory and independent review continuity.
+Chosen option: **Option 2 (Enforce Single-Line Dense UI, Key-First Live Editable Pool & Mandatory Context/Audit Protocol)**.
 
 ### Architectural Design
 
-1. **Human-Oriented Space-Efficient Layout (`public/workbench/`)**:
-   * **Single-Line Collapsed ADR Clause Cards**: When collapsed, `.clause-top` arranges the clause title, inline metadata (`status · Section · vN` on the same horizontal row using available space), and right-aligned action buttons on one horizontal line (`flex-wrap: nowrap` on desktop) rather than stacking metadata beneath the heading.
-   * **Single-Line Table Transitions & Humanized Trigger Cells**: `Clause Trigger Audit Trail` renders human-readable clause headings (`Confirmation`, `Consequences`, etc.) and trigger labels (`Clause Approved`, `Clause Edited`) with `white-space: nowrap` on `transition` and `status` cells so short status transitions never wrap across multiple rows.
-   * **Zero Raw Identifiers & Zero Engine Branding**: Replace raw `type: architecture` kickers, raw lowercase/hyphenated timeline type tags (`doc-edit`, `chat-turn`, `opencode-run`), and `on postgres` / `on sqlite` SQL status strings and Markdown `**Engine:**` lines with clean domain terminology.
-2. **SQL Workbench Selection & Model Catalog Cleanup (`public/workbench/index.html`, `public/workbench/app.js`, `public/workbench/styles.css`)**:
-   * Clicking any SQL preset button applies `.is-active` styling to that preset button until the SQL textarea diverges manually, and renders `<Active Preset Title> · <N> row(s)` (or `Custom SQL Query · <N> row(s)`) in the status bar without any database engine label.
-   * Remove the redundant `Provider` column from **Model Catalog & Capabilities**, displaying `Model`, `API Key`, `Modalities`, `Context Window`, `Runs`, `Success Rate`, and `Avg Latency`.
-3. **Mandatory Keyed Pool, Cache Integrity & Editable API Keys (`server.js`, `scripts/dbos_worker.py`, `public/workbench/`)**:
-   * **No Unkeyed Execution**: Remove `opencode_anon` (`NONE`) from both `listOpenCodeModels` and `dispatchOpenCodeRun`; if no enabled key exists for a provider, surface a configuration error rather than dispatching unkeyed traffic.
-   * **Fingerprint-Checked Catalog Cache & Stable Env Key IDs**: Compute a deterministic pool fingerprint over all resolved environment and managed keys (`slot_id`, `fingerprint`, `enabled`) and re-probe live whenever the pool signature differs from cached metadata, ensuring configured secrets (`OPENCODE_API_KEY`, `OPENCODE_API_KEY_2`, `NVIDIA_API_KEY`) always appear immediately. Anchor stored key overrides and cooldowns on stable `envName`/`fingerprint` identities rather than positional array sequence.
-   * **Inline Key Editing**: Add an **Edit** control on every row in the **API Keys** table (updating `slot_label` in `provider_key_slots` for both environment overrides and managed keys, and optionally rotating the encrypted secret for managed keys) and fix `set_provider_key_state` so label edits persist cleanly in DBOS.
-4. **DBOS Memory Recovery, Detailed Turn Capture & Cross-Agent Attribution (`AGENTS.md`, `server.js`, `scripts/dbos_worker.py`)**:
-   * **Turn-Start Memory Recovery (`GET /internal/session/context`)**: Expose read-only context hydration on `/internal/session/context` returning recent events, active decisions, operator corrections/rules, and unresolved open questions so every orchestrator session and post-compaction resume queries memory before planning or modifying files.
-   * **Full-Detail Per-Turn Capture**: Record structured `chat-turn`, `discussion`, `decision`, and `opencode-run` records capturing `userPrompt`, `decisions`, `corrections`, `files_changed`, `implementingModel`, and `reviewingModel` into DBOS `session_events`.
-   * **Independent Model Delegation & Cross-Review Gate**: Implement UI/backend changes via telemetry-ranked OpenCode and NVIDIA NIM worker models (`dispatchOpenCodeRun`), verify completed outputs with a distinct reviewer model (`implementer != verifier`), and display exact model attribution per completed task.
+1. **Human-Oriented Space-Efficient UI & Clean Labels**:
+   * **Single-Line Collapsed Rows**: Collapsed ADR clause cards display title, inline metadata (`status`, section, version), and right-aligned action buttons on one horizontal row, utilizing available horizontal width rather than stacking metadata underneath.
+   * **Non-Wrapping Compact Cells**: Short status, transition, and timestamp cells stay single-line (`no wrap`) and render human-readable headings and action labels free of raw slugs or mechanical identifiers.
+   * **Zero Internal Engine Branding**: Query results, Markdown exports, kickers, and badges never expose internal database engines or storage brands.
+2. **Query Workbench Active Presets & Model Catalog Refinement**:
+   * **Active Preset Selection**: Selecting a diagnostic query preset visibly retains active button styling until query text changes manually and displays `<Active Preset Name> · <N> row(s)` beside results.
+   * **Key-First Model Catalog**: Remove redundant vendor columns so each row focuses clearly on Model, **Service Credential Account**, capabilities, and empirical telemetry.
+3. **Key-First Service Pool, Cache Integrity & Editable Credentials**:
+   * **Distinct Keyed Service Identity**: Distinct credentials backed by the same upstream vendor share protocol adapter behavior while registering first as separate **Service Credential Accounts** with independent quotas, cooldowns, telemetry, and labels; upstream provider acts strictly as a secondary attribute.
+   * **Mandatory Keyed Execution**: Inference calls MUST never execute anonymously without an enabled key; missing-key states fail explicitly with a configuration error.
+   * **Fingerprint-Driven Cache Invalidation & Stable Identities**: Credential discovery anchors stored overrides and cooldowns to stable key identities rather than positional array sequence, and catalog caches invalidate immediately whenever the active credential-pool fingerprint changes.
+   * **Inline Credential Editing**: Every credential row supports inline label editing and, for managed keys, secret rotation persisted durably across restarts.
+4. **Durable Workflow Engine Memory Recovery & Cross-Agent Verification Gate**:
+   * **Turn-Start Context Recovery**: Orchestrator runs and post-compaction resumes MUST query recent session context, active decisions, operator rules, and open questions from the **Durable Workflow Engine** before planning or modifying files.
+   * **Full-Detail Session Capture**: Every substantive turn records prompts, corrections, rules, decisions, changed files, and exact executing/verifying model attributions.
+   * **Independent Cross-Review**: Completed changes from approved ADRs undergo an independent audit executed by a model distinct from the implementer, with exact attribution recorded.
 
 ### Consequences
 
-* Good, because collapsed ADR clauses, trigger audit rows, SQL results, and Model Catalog tables stay compact, scannable, and free of internal database or mechanical jargon.
-* Good, because key-pool fingerprinting prevents stale container caches from hiding configured secrets (`OPENCODE_API_KEY`, `OPENCODE_API_KEY_2`, `NVIDIA_API_KEY`), and inline key editing keeps labels and rotated credentials maintainable in the Workbench.
-* Good, because strict keyed execution and dual-model review attribution eliminate untracked anonymous calls and single-agent blind spots.
-* Bad, because removing the unkeyed fallback means OpenCode inference will fail cleanly with an explicit missing-key error if all OpenCode API keys are removed or disabled.
+* Good, because dense single-line rows minimize vertical scrolling, key-first tracking isolates rate limits and telemetry accurately across accounts sharing a vendor, and stale caches can no longer hide valid credentials.
+* Bad, because prohibiting anonymous unkeyed execution causes explicit errors whenever no valid key is enabled, and shifting key identity from positional index to stable fingerprints requires seamless migration of legacy overrides.
 
 ### Confirmation
 
-* Verified after approval by: (1) inspecting all 3 tabs in headless Chromium (`ADRs & Docs`, `Session Stream`, `Model Telemetry`) confirming single-line collapsed clause headers, single-line trigger transitions, `.is-active` SQL preset selection with engine-free status text, and zero `Provider` column in Model Catalog; (2) confirming all configured secrets (`OPENCODE_API_KEY`, `OPENCODE_API_KEY_2`, `NVIDIA_API_KEY`) render immediately in **API Keys** with working inline label/secret editing and zero anonymous fallback; (3) verifying `GET /internal/session/context` and structured `session_events` records; and (4) recording an independent post-implementation review run by a distinct peer model from the implementing model.
+* Verified after approval via headless UI verification confirming single-line collapsed clauses, non-wrapping transitions, zero engine branding or redundant vendor columns, active preset styling, full live key-pool visibility with working inline editing and strict keyed failure behavior, active context recovery endpoints, and an independent peer review run distinct from the implementing model.
 
 ## Pros and Cons of the Options
 
-### Option 1: Keep multi-line clause rows, stale TTL caching, and unattributed orchestration
-* Good, because zero refactoring of existing handlers or stylesheets is required.
-* Bad, because operators continue encountering wasted vertical space, raw engine/slug labels, hidden API keys behind stale caches, unattributed anonymous model runs, and unreviewed single-agent edits.
+### Option 1: Keep stacked clause layouts, passive snapshot caching, unkeyed fallback, and ad-hoc verification
+* Good, because no layout, cache, or key-lifecycle refactoring is needed.
+* Bad, because operators continue suffering wasted scrolling, engine/slug leaks, hidden API keys, untracked anonymous runs, and context drift.
 
-### Option 2: Enforce Single-Line Human-Oriented UI, Live Key-Fingerprinted Editable Pool, Mandatory Keyed Execution & Dual-Agent DBOS Memory Protocol
-* Good, because UI density, label hygiene, key accuracy, memory continuity, and cross-agent verification all align cleanly under MADR 4 governance.
-* Bad, because changing key-slot identity from positional index to fingerprint requires migrating any legacy cooldown/override entries seamlessly.
+### Option 2: Enforce Single-Line Dense UI, Key-First Live Editable Pool & Mandatory Context/Audit Protocol
+* Good, because layout density, clean labels, accurate key-first routing, durable memory recovery, and dual-agent verification align cleanly under `ADR-011` and `ADR-012`.
+* Bad, because migrating legacy positional cooldown records to fingerprint-anchored keys must preserve existing health state cleanly.

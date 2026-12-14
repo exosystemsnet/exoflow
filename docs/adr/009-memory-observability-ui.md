@@ -7,12 +7,9 @@ consulted: []
 informed: []
 type: "architecture"
 tags:
-  - memory-ui
   - observability
-  - ladybugdb
-  - codebase-memory-mcp
-  - willow25
-  - meadowcap
+  - memory-ui
+  - graph-health
   - telemetry
   - leptos
 ---
@@ -21,67 +18,54 @@ tags:
 
 ## Context and Problem Statement
 
-Both `adamosophy/Excalidraw-rs` (`MemoryExplorer.tsx` + top-level status bar) and `exonomyapp/exonovel` (`MemoryToolingPanel.tsx` + `provider_models`) built visual explorers showing MCP server connectivity, `LadybugDB` module/ADR graphs, `codebase-memory-mcp` AST symbol counts, `Spec-to-Code` coverage bars, and System-1 decision offload ratios. Meanwhile, `coleam00/Archon` (`MetricsOverview` / `MetricsDetails`) emphasized calibrated telemetry cards directly tied to workflow outcomes rather than raw server ping lights alone. For ExoFlow developers to govern designs and diagnose bottlenecks across simultaneous droid runs, ExoFlow needs unified, idiomatic Leptos UI components that connect **memory system health** (`EndoNous`, `ExoNous`, `willow25`/Meadowcap, `LadybugDB`, `codebase-memory-mcp`, Python `dbos`, and optional `Julia-1-ONNX`) directly to **development flow outcomes**.
+Operators governing concurrent development workflows need visibility into whether memory subsystems are actively accelerating execution or introducing index staleness, memory pressure, or failed retries. Simple binary service lights do not diagnose stale structural indexes, missing spec-to-code coverage, memory store sync lag, or capability lease exposure. ExoFlow needs unified observability views connecting memory system health directly to verified engineering outcomes.
 
 ## Decision Drivers
 
-* Surface whether memory tools (`LadybugDB` graph, `codebase-memory-mcp` AST, `willow25` sync, and DBOS) are genuinely accelerating droid execution or creating staleness, RAM pressure, or cold-miss retries.
-* Unify the visual breakthroughs from `Excalidraw-rs` (Architecture Map DAG, Spec-to-Code dual progress bars, live pulsing MCP rows, AST/graph topology bars) and `exonovel` (persisted collapsible help-annotated cards, `provider_models` deprecation/cooldown status) inside Rust + Leptos SSR/WASM.
-* Add ExoFlow-native visibility absent from both reference repos: `EndoNous` vs. `ExoNous` read/write routing, `willow25` OPFS sync lag & ephemeral Meadowcap capability leases, `LadybugDB` LRU handle pressure (`open_dbs / max_open_dbs`), index staleness (`indexed SHA vs. HEAD`), and Cole-Medin-inspired context compression ROI & first-pass verifier win rates.
-* Persist panel/filter/help states in Neon PostgreSQL per authenticated `did:peer:4` with zero pre-auth UI flash (`ADR-006`).
+* Connect **Knowledge Graph Service**, **Codebase Structural Index**, P2P sync, **Durable Workflow Engine**, and **System-1 Decision Classifier** health directly to flow outcomes.
+* Surface interactive architecture DAGs, spec-to-code coverage bars, `EndoNous` vs. `ExoNous` read/write routing, capability lease controls, and LRU handle pressure within host memory limits.
+* Track key-first model latency, success rates, cooldowns, context compression ROI, and first-pass verification win rates.
+* Persist operator dashboard preferences cleanly per identity without pre-auth UI flash (`ADR-006`).
 
 ## Considered Options
 
-* **Option 1: Raw server health indicator strip + plain log table** — Show only green/red process status lights and text logs for MCPs and databases.
-* **Option 2: Interactive Memory & Flow Telemetry Workspace in Leptos** — Combine a compact always-visible health HUD with dedicated **Memory & Telemetry** views linking `Spec-to-Code` coverage, `EndoNous`/`ExoNous` + Meadowcap leases, MCP workload/LRU telemetry, calibrated flow impact cards, and provider-agnostic model/key telemetry.
+* **Option 1: Binary health strip + raw log table** — Display only process up/down indicators and plain text logs.
+* **Option 2: Interactive Memory & Flow Telemetry Workspace** — Pair a compact live health strip with Spec-to-Code maps, capability lease inspection, workload LRU telemetry, flow-impact metrics, and key-first model telemetry leaderboards.
 
 ## Decision Outcome
 
-Chosen option: **Option 2 (Interactive Memory & Flow Telemetry Workspace in Leptos)**, because visual graph coverage, stale-index warnings, brain routing status, and flow-impact metrics turn passive diagnostics into actionable development control.
+Chosen option: **Option 2 (Interactive Memory & Flow Telemetry Workspace)**.
 
 ### Architectural Design
 
-1. **Global Memory & Sync Status Strip (Non-Intrusive Header HUD)**:
-   * Compact single-line status strip updated via per-user SSE (`PgListener`):
-     * Active brain target indicator (`Read: ExoNous | Write: EndoNous` or `EndoNous / EndoNous`)
-     * `willow25`: OPFS ↔ hub sync parity + active Meadowcap lease count
-     * `LadybugDB`: connected / LRU open handles (`e.g., 2/3`) + idle unload timer
-     * `Codebase Memory`: indexed repo status (`Fresh @ <sha>` vs. `Stale (+N commits)`)
-     * `DBOS`: active durable workflows / queue depth
-2. **Spec-to-Code & Architecture Governance Map (`Excalidraw-rs` evolution)**:
-   * **Interactive Crate/Module Dependency DAG**: Renders project modules colored by lifecycle (`Planned` | `Written` | `Verified`), showing `DEPENDS_ON`, `GOVERNS` (ADRs), `MAPS_FROM` (upstream pattern sources), and `LESSON_FOR` guardrails on click.
-   * **Per-Module Spec-to-Code Coverage Bars**: Dual horizontal progress bars comparing approved ADR specs vs. live `codebase-memory-mcp` AST symbols/edges, highlighting unimplemented specs or undocumented code immediately.
-   * **Graph & AST Distribution Histograms**: Visual edge totals (`GOVERNS`, `LESSON_FOR`, `DEPENDS_ON`) and AST node breakdowns (`Function`, `Struct`, `Impl`, `Module`).
-3. **`EndoNous` / `ExoNous` & Meadowcap Lease Inspector (`ADR-002` & `ADR-003`)**:
-   * Displays last sync timestamp, local OPFS replica size, blind-index token count at rest on `exoflow.exosystems.net`, and a live table of active ephemeral Meadowcap capability leases (`subspace`, path prefix such as `/workflows/<id>/*`, assignee droid/collaborator, remaining TTL, and instant **Revoke Lease** control).
-4. **Workload Health, Host RAM & Context ROI Telemetry (`Archon`-calibrated metrics)**:
-   * **Live MCP Workload & LRU Guard**: Per-service row (`ladybug-memory`, `codebase-memory`, `exoflow-dbos`, optional `decision-model`) showing active operation indicator, measured lookup latency (`p50` / `p95` ms), handle slot count vs. `LADYBUG_MAX_OPEN_DBS`, and systemd cgroup RAM headroom (`ADR-007`).
-   * **Development-Flow Impact Cards**: Measures directly whether memory improves velocity:
-     * **Context Compression Ratio**: AST/graph slice tokens injected vs. full-repo raw tokens avoided.
-     * **Memory-Assisted vs. Cold First-Pass Verifier Rate**: Percentage of droid runs passing the Independent Verifier (`PASS`) on attempt 1 with `LadybugDB` + `codebase-memory-mcp` hits vs. cold passes.
-     * **System-1 Offload Ratio**: Classification decisions served by `Julia-1-ONNX` vs. generative LLM dispatches.
-     * **Re-Index Lag**: Commits elapsed since last incremental AST/graph sync, with one-click **Re-Index Project**.
-5. **Model & Key Telemetry Leaderboard (`ADR-004` & `ADR-010`)**:
-   * Displays OpenCode (`opencode_1`, `opencode_2`, ...) and NVIDIA NIM (`nvidia_1`, ...) models side-by-side ranked by telemetry, tracking duration distributions (`p50` / `max` ms), pass/fail rate, `429` / `404` / timeout cooldown countdowns, and drill-down run logs.
-6. **Universal Persisted Collapsible Panels & Drill-Down Drawers (`ADR-006` & `ADR-008`)**:
-   * Every dashboard card persists collapsed/expanded state, help explainer (`?`) toggle, selected project filter, and sort order in Neon PostgreSQL keyed by `did:peer:4`—keeping the `Indexed Docs` split-pane ADR reader and `Session Timeline` one click away.
+1. **Global Memory & Sync Status Strip**:
+   * Compact real-time status bar displaying active memory read/write targets (`EndoNous` vs. `ExoNous`), P2P sync parity and active capability lease count, graph handle saturation vs. LRU ceiling, structural index freshness against current HEAD, and active workflow depth.
+2. **Spec-to-Code & Architecture Governance Map**:
+   * Interactive module dependency graph colored by lifecycle (`Planned`, `Written`, `Verified`) showing ADR governance and guardrail relationships.
+   * Dual coverage bars comparing approved ADR specifications against indexed codebase symbols, plus node/edge distribution summaries.
+3. **Memory Store & Capability Lease Inspector**:
+   * Displays sync timestamps, local replica footprint, blind-index token counts, and an interactive table of active ephemeral capability leases with instant **Revoke Lease** controls (`ADR-002`, `ADR-003`).
+4. **Workload Health, Host RAM & Context ROI Metrics**:
+   * Per-service rows track live activity, lookup latency percentiles, LRU handle occupancy, and host cgroup memory headroom (`ADR-007`).
+   * Flow-impact indicators surface context compression ratio, memory-assisted vs. cold first-pass verifier win rate, System-1 classifier offload ratio, and index lag with one-click re-index triggers.
+5. **Key-First Model Telemetry Leaderboard**:
+   * Ranks **Service Credential Accounts** and their available models by empirical success rate, latency percentiles, and active cooldown countdowns (`ADR-004`, `ADR-010`).
 
 ### Consequences
 
-* Good, because developers can spot stale AST indexes, `2 GB` host LRU pressure, under-documented modules, and failing models before assigning concurrent droids.
-* Good, because linking memory hits directly to Independent Verifier pass rates proves empirically which memory strategies improve code quality and speed.
-* Bad, because computing AST staleness diffs and per-model latency percentiles adds lightweight aggregation queries over telemetry tables.
+* Good, because operators identify stale indexes, host memory pressure, spec-to-code gaps, and degraded model credentials before scheduling parallel runs.
+* Bad, because computing index staleness diffs and latency percentiles adds lightweight aggregation overhead over telemetry storage.
 
 ### Confirmation
 
-* Verified by Leptos UI compilation in GitHub Actions, live SSE updates incrementing MCP/sync counters without page reload, verified staleness detection when a test commit advances past the last AST index SHA, live display and revocation of an ephemeral Meadowcap lease, and persisted panel states surviving browser reloads with zero pre-auth flash.
+* Verified by clean UI compilation, real-time SSE telemetry updates, staleness detection upon repository advances, live capability lease revocation, and persisted layout preferences across reloads.
 
 ## Pros and Cons of the Options
 
-### Option 1: Raw server health indicator strip + plain log table
-* Good, because minimal frontend components are required.
-* Bad, because binary up/down indicators hide stale indexes, spec-to-code gaps, brain-sync drift, LRU memory pressure, and whether memory retrieval actually improves droid success.
+### Option 1: Binary health strip + raw log table
+* Good, because minimal UI state is needed.
+* Bad, because up/down lights conceal stale indexes, lease risks, LRU saturation, and actual impact on verification success.
 
-### Option 2: Interactive Memory & Flow Telemetry Workspace in Leptos
-* Good, because it surfaces spec coverage, brain/lease governance, MCP LRU workload, and flow-impact telemetry in one persisted operator view.
-* Bad, because telemetry aggregation schemas (`provider_key_models`, `memory_ops`, and lease metadata) must stay synchronized across Rust, Python DBOS, and MCP collectors.
+### Option 2: Interactive Memory & Flow Telemetry Workspace
+* Good, because spec coverage, memory leasing, host resource pressure, and key-first model impact unite in one operator view.
+* Bad, because telemetry aggregation schemas must remain synchronized across frontend, workflow worker, and external memory services.
