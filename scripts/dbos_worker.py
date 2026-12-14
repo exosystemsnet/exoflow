@@ -2,6 +2,7 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 import pathlib
 import re
@@ -392,7 +393,46 @@ def _init_schema():
                     ok BOOLEAN NOT NULL,
                     duration_ms INTEGER NOT NULL DEFAULT 0,
                     exit_code INTEGER,
-                    error TEXT NOT NULL DEFAULT ''
+                    error TEXT NOT NULL DEFAULT '',
+                    trace_id TEXT NOT NULL DEFAULT '',
+                    parent_span_id TEXT NOT NULL DEFAULT '',
+                    span_id TEXT NOT NULL DEFAULT '',
+                    task_category TEXT NOT NULL DEFAULT 'general',
+                    ttft_ms INTEGER,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    reasoning_tokens INTEGER,
+                    cached_tokens INTEGER,
+                    tool_steps INTEGER NOT NULL DEFAULT 0,
+                    finish_reason TEXT NOT NULL DEFAULT '',
+                    failure_category TEXT NOT NULL DEFAULT '',
+                    outcome_score DOUBLE PRECISION,
+                    spans_json JSONB NOT NULL DEFAULT '[]'::jsonb
+                );
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS trace_id TEXT NOT NULL DEFAULT '';
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS parent_span_id TEXT NOT NULL DEFAULT '';
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS span_id TEXT NOT NULL DEFAULT '';
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS task_category TEXT NOT NULL DEFAULT 'general';
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS ttft_ms INTEGER;
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS input_tokens INTEGER;
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS output_tokens INTEGER;
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS reasoning_tokens INTEGER;
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS cached_tokens INTEGER;
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS tool_steps INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS finish_reason TEXT NOT NULL DEFAULT '';
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS failure_category TEXT NOT NULL DEFAULT '';
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS outcome_score DOUBLE PRECISION;
+                ALTER TABLE inference_runs ADD COLUMN IF NOT EXISTS spans_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+                CREATE TABLE IF NOT EXISTS inference_outcomes (
+                    outcome_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    trace_id TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'verifier',
+                    verdict TEXT NOT NULL DEFAULT 'pass',
+                    reward_score DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+                    reviewer_model TEXT NOT NULL DEFAULT '',
+                    delta_notes TEXT NOT NULL DEFAULT '',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
                 CREATE TABLE IF NOT EXISTS inference_cooldowns (
                     cooldown_key TEXT PRIMARY KEY,
@@ -411,6 +451,8 @@ def _init_schema():
                 CREATE INDEX IF NOT EXISTS idx_session_events_created ON session_events (created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_adr_clauses_adr ON adr_clauses (adr_id, sort_order);
                 CREATE INDEX IF NOT EXISTS idx_inference_runs_created ON inference_runs (created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_inference_runs_trace ON inference_runs (trace_id);
+                CREATE INDEX IF NOT EXISTS idx_inference_outcomes_run ON inference_outcomes (run_id, created_at DESC);
 
                 CREATE OR REPLACE FUNCTION exoflow_adr_clause_notify() RETURNS TRIGGER AS $$
                 DECLARE
@@ -578,7 +620,32 @@ def _init_schema():
                     ok INTEGER NOT NULL,
                     duration_ms INTEGER NOT NULL DEFAULT 0,
                     exit_code INTEGER,
-                    error TEXT NOT NULL DEFAULT ''
+                    error TEXT NOT NULL DEFAULT '',
+                    trace_id TEXT NOT NULL DEFAULT '',
+                    parent_span_id TEXT NOT NULL DEFAULT '',
+                    span_id TEXT NOT NULL DEFAULT '',
+                    task_category TEXT NOT NULL DEFAULT 'general',
+                    ttft_ms INTEGER,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    reasoning_tokens INTEGER,
+                    cached_tokens INTEGER,
+                    tool_steps INTEGER NOT NULL DEFAULT 0,
+                    finish_reason TEXT NOT NULL DEFAULT '',
+                    failure_category TEXT NOT NULL DEFAULT '',
+                    outcome_score REAL,
+                    spans_json TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE TABLE IF NOT EXISTS inference_outcomes (
+                    outcome_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    trace_id TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'verifier',
+                    verdict TEXT NOT NULL DEFAULT 'pass',
+                    reward_score REAL NOT NULL DEFAULT 1.0,
+                    reviewer_model TEXT NOT NULL DEFAULT '',
+                    delta_notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS inference_cooldowns (
                     cooldown_key TEXT PRIMARY KEY,
@@ -594,6 +661,8 @@ def _init_schema():
                     cooldown_until_ms INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_inference_runs_created ON inference_runs (created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_inference_runs_trace ON inference_runs (trace_id);
+                CREATE INDEX IF NOT EXISTS idx_inference_outcomes_run ON inference_outcomes (run_id, created_at DESC);
                 CREATE VIRTUAL TABLE IF NOT EXISTS session_events_fts USING fts5(
                     event_id UNINDEXED,
                     title,
@@ -629,6 +698,28 @@ def _init_schema():
                     );
                 END;
                 """)
+                existing_cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(inference_runs)").fetchall()
+                }
+                sqlite_additions = [
+                    ("trace_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("parent_span_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("span_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("task_category", "TEXT NOT NULL DEFAULT 'general'"),
+                    ("ttft_ms", "INTEGER"),
+                    ("input_tokens", "INTEGER"),
+                    ("output_tokens", "INTEGER"),
+                    ("reasoning_tokens", "INTEGER"),
+                    ("cached_tokens", "INTEGER"),
+                    ("tool_steps", "INTEGER NOT NULL DEFAULT 0"),
+                    ("finish_reason", "TEXT NOT NULL DEFAULT ''"),
+                    ("failure_category", "TEXT NOT NULL DEFAULT ''"),
+                    ("outcome_score", "REAL"),
+                    ("spans_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ]
+                for col_name, col_def in sqlite_additions:
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE inference_runs ADD COLUMN {col_name} {col_def}")
                 conn.commit()
             finally:
                 conn.close()
@@ -1131,7 +1222,49 @@ def dbos_step_persist_session_event(event: dict) -> dict:
 
 @DBOS.workflow()
 def record_session_event_wf(event: dict) -> dict:
-    return dbos_step_persist_session_event(event)
+    res = dbos_step_persist_session_event(event)
+    metadata = event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+    audits = metadata.get("auditingModels")
+    if isinstance(audits, list):
+        for item in audits:
+            if not isinstance(item, dict):
+                continue
+            r_id = str(item.get("runId") or item.get("run_id") or "").strip()
+            if not r_id:
+                continue
+            raw_out = item.get("outcome") if item.get("outcome") is not None else item.get("verdict")
+            raw_score = item.get("rewardScore") if item.get("rewardScore") is not None else item.get("reward_score")
+            if raw_out is None and raw_score is None:
+                continue
+            norm_out = str(raw_out or "").strip().lower()
+            if norm_out in ("pass", "passed", "accepted", "approved", "verified"):
+                verdict = "pass"
+            elif norm_out in ("fail", "failed", "rejected", "reverted", "error"):
+                verdict = "fail"
+            elif raw_score is not None:
+                verdict = "pass" if float(raw_score) >= 0.5 else "fail"
+            else:
+                continue
+            try:
+                existing = _query_one(
+                    "SELECT outcome_id FROM inference_outcomes WHERE run_id = %s AND source = 'session-audit' LIMIT 1"
+                    if DB_ENGINE == "postgres"
+                    else "SELECT outcome_id FROM inference_outcomes WHERE run_id = ? AND source = 'session-audit' LIMIT 1",
+                    (r_id,),
+                )
+                if not existing:
+                    record_telemetry_outcome({
+                        "runId": r_id,
+                        "traceId": str(item.get("traceId") or item.get("trace_id") or ""),
+                        "source": "session-audit",
+                        "verdict": verdict,
+                        **({"rewardScore": float(raw_score)} if raw_score is not None else {}),
+                        "reviewerModel": str(item.get("model") or item.get("reviewerModel") or ""),
+                        "deltaNotes": str(item.get("deltaNotes") or item.get("notes") or "")[:500],
+                    })
+            except Exception:
+                pass
+    return res
 
 
 @DBOS.step()
@@ -1459,6 +1592,19 @@ def edit_clause(payload: dict) -> dict:
         },
     })
 
+    if payload.get("runId") or payload.get("traceId"):
+        try:
+            record_telemetry_outcome({
+                "runId": str(payload.get("runId") or ""),
+                "traceId": str(payload.get("traceId") or ""),
+                "source": "clause-revert",
+                "verdict": "reverted",
+                "rewardScore": 0.0,
+                "deltaNotes": f"Clause {clause_id} reverted to proposed by {actor}",
+            })
+        except Exception:
+            pass
+
     return {
         "ok": True,
         "clause_id": clause_id,
@@ -1539,6 +1685,19 @@ def approve_clause_or_doc(payload: dict) -> dict:
             "triggeredWorkflows": [w.get("workflowId") for w in triggered_workflows],
         },
     })
+
+    if payload.get("runId") or payload.get("traceId"):
+        try:
+            record_telemetry_outcome({
+                "runId": str(payload.get("runId") or ""),
+                "traceId": str(payload.get("traceId") or ""),
+                "source": "clause-approve",
+                "verdict": "accepted",
+                "rewardScore": 1.0,
+                "deltaNotes": f"ADR-{adr_id} approved by {actor}",
+            })
+        except Exception:
+            pass
 
     return {
         "ok": True,
@@ -2071,8 +2230,26 @@ def delete_provider_key_slot(payload: dict) -> dict:
     return {"ok": True, "slot_id": slot_id}
 
 
+def _opt_int(val):
+    if val is None or val == "":
+        return None
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_float(val):
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def record_telemetry_run(payload: dict) -> dict:
-    run_id = str(payload.get("run_id") or f"run-{uuid.uuid4().hex[:16]}")
+    run_id = str(payload.get("runId") or payload.get("run_id") or f"run-{uuid.uuid4().hex[:16]}")
     now = str(payload.get("ts") or utc_now_iso())
     provider = str(payload.get("provider") or "opencode").strip().lower()
     key_slot = str(payload.get("keySlot") or "").strip()
@@ -2085,16 +2262,40 @@ def record_telemetry_run(payload: dict) -> dict:
         exit_code = int(exit_code)
     error = str(payload.get("error") or "")[:500]
 
+    trace_id = str(payload.get("traceId") or payload.get("trace_id") or "").strip()
+    parent_span_id = str(payload.get("parentSpanId") or payload.get("parent_span_id") or "").strip()
+    span_id = str(payload.get("spanId") or payload.get("span_id") or "").strip()
+    task_category = str(payload.get("taskCategory") or payload.get("task_category") or "general").strip().lower()[:64] or "general"
+    ttft_ms = _opt_int(payload.get("ttftMs") if payload.get("ttftMs") is not None else payload.get("ttft_ms"))
+    input_tokens = _opt_int(payload.get("inputTokens") if payload.get("inputTokens") is not None else payload.get("input_tokens"))
+    output_tokens = _opt_int(payload.get("outputTokens") if payload.get("outputTokens") is not None else payload.get("output_tokens"))
+    reasoning_tokens = _opt_int(payload.get("reasoningTokens") if payload.get("reasoningTokens") is not None else payload.get("reasoning_tokens"))
+    cached_tokens = _opt_int(payload.get("cachedTokens") if payload.get("cachedTokens") is not None else payload.get("cached_tokens"))
+    tool_steps = max(0, int(payload.get("toolSteps") or payload.get("tool_steps") or 0))
+    finish_reason = str(payload.get("finishReason") or payload.get("finish_reason") or "").strip()[:64]
+    failure_category = str(
+        payload.get("failureCategory") or payload.get("failure_category") or ("ok" if ok else "error")
+    ).strip().lower()[:64]
+    outcome_score = _opt_float(payload.get("outcomeScore") if payload.get("outcomeScore") is not None else payload.get("outcome_score"))
+    spans_val = payload.get("spans")
+    spans_json = json.dumps(spans_val if isinstance(spans_val, list) else [])
+
     if model:
         if DB_ENGINE == "postgres":
             _execute(
                 """
                 INSERT INTO inference_runs
-                    (run_id, created_at, provider, key_slot, key_label, model, ok, duration_ms, exit_code, error)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    (run_id, created_at, provider, key_slot, key_label, model, ok, duration_ms, exit_code, error,
+                     trace_id, parent_span_id, span_id, task_category, ttft_ms, input_tokens, output_tokens,
+                     reasoning_tokens, cached_tokens, tool_steps, finish_reason, failure_category, outcome_score, spans_json)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                 ON CONFLICT (run_id) DO NOTHING
                 """,
-                (run_id, now, provider, key_slot, key_label, model, ok, duration_ms, exit_code, error),
+                (
+                    run_id, now, provider, key_slot, key_label, model, ok, duration_ms, exit_code, error,
+                    trace_id, parent_span_id, span_id, task_category, ttft_ms, input_tokens, output_tokens,
+                    reasoning_tokens, cached_tokens, tool_steps, finish_reason, failure_category, outcome_score, spans_json,
+                ),
             )
             if ok:
                 _execute(
@@ -2135,10 +2336,16 @@ def record_telemetry_run(payload: dict) -> dict:
             _execute(
                 """
                 INSERT OR IGNORE INTO inference_runs
-                    (run_id, created_at, provider, key_slot, key_label, model, ok, duration_ms, exit_code, error)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (run_id, created_at, provider, key_slot, key_label, model, ok, duration_ms, exit_code, error,
+                     trace_id, parent_span_id, span_id, task_category, ttft_ms, input_tokens, output_tokens,
+                     reasoning_tokens, cached_tokens, tool_steps, finish_reason, failure_category, outcome_score, spans_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (run_id, now, provider, key_slot, key_label, model, 1 if ok else 0, duration_ms, exit_code, error),
+                (
+                    run_id, now, provider, key_slot, key_label, model, 1 if ok else 0, duration_ms, exit_code, error,
+                    trace_id, parent_span_id, span_id, task_category, ttft_ms, input_tokens, output_tokens,
+                    reasoning_tokens, cached_tokens, tool_steps, finish_reason, failure_category, outcome_score, spans_json,
+                ),
             )
             if ok:
                 _execute(
@@ -2178,7 +2385,104 @@ def record_telemetry_run(payload: dict) -> dict:
     return {"ok": True, "run_id": run_id}
 
 
-def _aggregate_stats(rows: list[dict], by_key: bool = False) -> list[dict]:
+def record_telemetry_outcome(payload: dict) -> dict:
+    run_id = str(payload.get("runId") or payload.get("run_id") or "").strip()
+    trace_id = str(payload.get("traceId") or payload.get("trace_id") or "").strip()
+    if not run_id and not trace_id:
+        raise ValueError("runId or traceId is required")
+
+    target_row = None
+    if run_id:
+        target_row = _query_one(
+            "SELECT run_id, trace_id FROM inference_runs WHERE run_id = %s"
+            if DB_ENGINE == "postgres"
+            else "SELECT run_id, trace_id FROM inference_runs WHERE run_id = ?",
+            (run_id,),
+        )
+    elif trace_id:
+        target_row = _query_one(
+            "SELECT run_id, trace_id FROM inference_runs WHERE trace_id = %s ORDER BY created_at DESC LIMIT 1"
+            if DB_ENGINE == "postgres"
+            else "SELECT run_id, trace_id FROM inference_runs WHERE trace_id = ? ORDER BY created_at DESC LIMIT 1",
+            (trace_id,),
+        )
+
+    resolved_run_id = target_row["run_id"] if target_row else run_id
+    resolved_trace_id = (target_row["trace_id"] if target_row else "") or trace_id
+    if not resolved_run_id:
+        raise ValueError("Matching inference run not found")
+
+    outcome_id = f"out-{uuid.uuid4().hex[:16]}"
+    source = str(payload.get("source") or "verifier").strip().lower()[:64]
+    verdict = str(payload.get("verdict") or "pass").strip().lower()[:64]
+    raw_score = payload.get("rewardScore") if payload.get("rewardScore") is not None else payload.get("reward_score")
+    if raw_score is None:
+        reward_score = 1.0 if verdict in ("pass", "accepted", "approved", "verified") else 0.0
+    else:
+        reward_score = max(0.0, min(1.0, float(raw_score)))
+    reviewer_model = str(payload.get("reviewerModel") or payload.get("reviewer_model") or "").strip()[:160]
+    delta_notes = str(payload.get("deltaNotes") or payload.get("delta_notes") or "").strip()[:500]
+    now = utc_now_iso()
+
+    if DB_ENGINE == "postgres":
+        _execute(
+            """
+            INSERT INTO inference_outcomes
+                (outcome_id, run_id, trace_id, source, verdict, reward_score, reviewer_model, delta_notes, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (outcome_id, resolved_run_id, resolved_trace_id, source, verdict, reward_score, reviewer_model, delta_notes, now),
+        )
+        avg_row = _query_one(
+            "SELECT AVG(reward_score) AS avg_score FROM inference_outcomes WHERE run_id = %s",
+            (resolved_run_id,),
+        )
+        new_score = float(avg_row["avg_score"]) if avg_row and avg_row["avg_score"] is not None else reward_score
+        if verdict in ("fail", "rejected", "verifier_rejection", "reverted"):
+            _execute(
+                "UPDATE inference_runs SET outcome_score = %s, failure_category = CASE WHEN failure_category IN ('', 'ok') THEN 'verifier_rejection' ELSE failure_category END WHERE run_id = %s",
+                (new_score, resolved_run_id),
+            )
+        else:
+            _execute(
+                "UPDATE inference_runs SET outcome_score = %s, failure_category = CASE WHEN %s >= 0.8 AND ok IS TRUE AND failure_category = 'verifier_rejection' THEN 'ok' ELSE failure_category END WHERE run_id = %s",
+                (new_score, reward_score, resolved_run_id),
+            )
+    else:
+        _execute(
+            """
+            INSERT INTO inference_outcomes
+                (outcome_id, run_id, trace_id, source, verdict, reward_score, reviewer_model, delta_notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (outcome_id, resolved_run_id, resolved_trace_id, source, verdict, reward_score, reviewer_model, delta_notes, now),
+        )
+        avg_row = _query_one(
+            "SELECT AVG(reward_score) AS avg_score FROM inference_outcomes WHERE run_id = ?",
+            (resolved_run_id,),
+        )
+        new_score = float(avg_row["avg_score"]) if avg_row and avg_row["avg_score"] is not None else reward_score
+        if verdict in ("fail", "rejected", "verifier_rejection", "reverted"):
+            _execute(
+                "UPDATE inference_runs SET outcome_score = ?, failure_category = CASE WHEN failure_category IN ('', 'ok') THEN 'verifier_rejection' ELSE failure_category END WHERE run_id = ?",
+                (new_score, resolved_run_id),
+            )
+        else:
+            _execute(
+                "UPDATE inference_runs SET outcome_score = ?, failure_category = CASE WHEN ? >= 0.8 AND ok = 1 AND failure_category = 'verifier_rejection' THEN 'ok' ELSE failure_category END WHERE run_id = ?",
+                (new_score, reward_score, resolved_run_id),
+            )
+
+    return {
+        "ok": True,
+        "outcome_id": outcome_id,
+        "run_id": resolved_run_id,
+        "trace_id": resolved_trace_id,
+        "outcome_score": round(new_score, 4),
+    }
+
+
+def _aggregate_stats(rows: list[dict], by_key: bool = False, by_category: bool = False) -> list[dict]:
     buckets = {}
     for r in rows:
         model = r.get("model")
@@ -2187,18 +2491,33 @@ def _aggregate_stats(rows: list[dict], by_key: bool = False) -> list[dict]:
         provider = r.get("provider") or "unknown"
         key_slot = r.get("key_slot") or ""
         key_label = r.get("key_label") or key_slot
-        bkey = f"{provider}:{key_slot}:{model}" if by_key else f"{provider}:{model}"
+        category = str(r.get("task_category") or "general").strip().lower() or "general"
+        if by_category:
+            bkey = f"{category}:{provider}:{key_slot}:{model}"
+        elif by_key:
+            bkey = f"{provider}:{key_slot}:{model}"
+        else:
+            bkey = f"{provider}:{model}"
+
         entry = buckets.get(bkey)
         if not entry:
             entry = {
                 "provider": provider,
                 "model": model,
-                **({"keySlot": key_slot, "keyLabel": key_label} if by_key else {}),
+                **({"keySlot": key_slot, "keyLabel": key_label} if (by_key or by_category) else {}),
+                **({"taskCategory": category} if by_category else {}),
                 "runs": 0,
                 "successes": 0,
                 "failures": 0,
                 "totalDurationMs": 0,
                 "maxDurationMs": 0,
+                "ttftSum": 0,
+                "ttftCount": 0,
+                "tokenSum": 0,
+                "tokenCount": 0,
+                "reasoningTokenSum": 0,
+                "outcomeSum": 0.0,
+                "outcomeCount": 0,
                 "lastRunAt": None,
                 "lastError": None,
             }
@@ -2214,6 +2533,19 @@ def _aggregate_stats(rows: list[dict], by_key: bool = False) -> list[dict]:
         entry["totalDurationMs"] += dur
         if dur > entry["maxDurationMs"]:
             entry["maxDurationMs"] = dur
+        if r.get("ttft_ms") is not None:
+            entry["ttftSum"] += int(r["ttft_ms"])
+            entry["ttftCount"] += 1
+        in_tok = int(r.get("input_tokens") or 0)
+        out_tok = int(r.get("output_tokens") or 0)
+        rsn_tok = int(r.get("reasoning_tokens") or 0)
+        if r.get("input_tokens") is not None or r.get("output_tokens") is not None:
+            entry["tokenSum"] += in_tok + out_tok
+            entry["tokenCount"] += 1
+            entry["reasoningTokenSum"] += rsn_tok
+        if r.get("outcome_score") is not None:
+            entry["outcomeSum"] += float(r["outcome_score"])
+            entry["outcomeCount"] += 1
         if not entry["lastRunAt"]:
             entry["lastRunAt"] = str(r.get("created_at") or "")
 
@@ -2222,22 +2554,121 @@ def _aggregate_stats(rows: list[dict], by_key: bool = False) -> list[dict]:
         out.append({
             "provider": e["provider"],
             "model": e["model"],
-            **({"keySlot": e["keySlot"], "keyLabel": e["keyLabel"]} if by_key else {}),
+            **({"keySlot": e["keySlot"], "keyLabel": e["keyLabel"]} if (by_key or by_category) else {}),
+            **({"taskCategory": e["taskCategory"]} if by_category else {}),
             "runs": e["runs"],
             "successes": e["successes"],
             "failures": e["failures"],
             "successRate": round(e["successes"] / e["runs"], 3) if e["runs"] > 0 else None,
             "avgDurationMs": round(e["totalDurationMs"] / e["runs"]) if e["runs"] > 0 else None,
             "maxDurationMs": e["maxDurationMs"],
+            "avgTtftMs": round(e["ttftSum"] / e["ttftCount"]) if e["ttftCount"] > 0 else None,
+            "avgTokens": round(e["tokenSum"] / e["tokenCount"]) if e["tokenCount"] > 0 else None,
+            "avgReasoningTokens": round(e["reasoningTokenSum"] / e["tokenCount"]) if e["tokenCount"] > 0 else None,
+            "avgOutcomeScore": round(e["outcomeSum"] / e["outcomeCount"], 3) if e["outcomeCount"] > 0 else None,
             "lastRunAt": e["lastRunAt"],
             "lastError": e["lastError"],
         })
     return out
 
 
+def _parse_iso_ts_sec(ts_val) -> float:
+    s = str(ts_val or "").strip()
+    if not s:
+        return datetime.now(timezone.utc).timestamp()
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return datetime.now(timezone.utc).timestamp()
+
+
+def compute_bradley_terry_scores(run_rows: list[dict], outcome_rows: list[dict] | None = None) -> dict:
+    outcome_by_run = {}
+    for o in (outcome_rows or []):
+        rid = str(o.get("run_id") or "")
+        if rid and o.get("reward_score") is not None:
+            outcome_by_run.setdefault(rid, []).append(float(o["reward_score"]))
+
+    traces = {}
+    now_sec = datetime.now(timezone.utc).timestamp()
+    for r in run_rows:
+        trace_id = str(r.get("trace_id") or "").strip()
+        model = str(r.get("model") or "").strip()
+        if not trace_id or not model:
+            continue
+        rid = str(r.get("run_id") or "")
+        if r.get("outcome_score") is not None:
+            q = float(r["outcome_score"])
+        elif rid in outcome_by_run:
+            vals = outcome_by_run[rid]
+            q = sum(vals) / len(vals)
+        else:
+            q = 1.0 if r.get("ok") else 0.0
+        age_hrs = max(0.0, (now_sec - _parse_iso_ts_sec(r.get("created_at"))) / 3600.0)
+        decay_w = math.exp(-age_hrs / 72.0)
+        bucket = traces.setdefault(trace_id, {})
+        prev = bucket.get(model)
+        if prev is None or q > prev[0]:
+            bucket[model] = (q, decay_w)
+
+    wins = {}
+    n_pairs = {}
+    models = set()
+    for trace_models in traces.values():
+        m_list = list(trace_models.keys())
+        if len(m_list) < 2:
+            continue
+        for i in range(len(m_list)):
+            for j in range(i + 1, len(m_list)):
+                ma, mb = m_list[i], m_list[j]
+                qa, wa = trace_models[ma]
+                qb, wb = trace_models[mb]
+                w = (wa + wb) * 0.5
+                p_ab = max(0.0, min(1.0, 0.5 + 0.5 * (qa - qb)))
+                p_ba = 1.0 - p_ab
+                wins[(ma, mb)] = wins.get((ma, mb), 0.0) + w * p_ab
+                wins[(mb, ma)] = wins.get((mb, ma), 0.0) + w * p_ba
+                n_pairs[(ma, mb)] = n_pairs.get((ma, mb), 0.0) + w
+                n_pairs[(mb, ma)] = n_pairs.get((mb, ma), 0.0) + w
+                models.add(ma)
+                models.add(mb)
+
+    if not models:
+        return {}
+
+    sorted_models = sorted(models)
+    theta = {m: 1.0 for m in sorted_models}
+    eps = 0.05
+    for _ in range(25):
+        next_theta = {}
+        for m in sorted_models:
+            w_num = eps
+            denom = eps
+            for other in sorted_models:
+                if other == m:
+                    continue
+                nij = n_pairs.get((m, other), 0.0)
+                if nij > 0:
+                    w_num += wins.get((m, other), 0.0)
+                    denom += nij / max(1e-9, theta[m] + theta[other])
+            next_theta[m] = max(1e-4, w_num / max(1e-9, denom))
+        log_mean = sum(math.log(next_theta[m]) for m in sorted_models) / len(sorted_models)
+        scale = math.exp(log_mean)
+        for m in sorted_models:
+            theta[m] = next_theta[m] / scale
+
+    return {m: round(1.0 / (1.0 + math.exp(-math.log(max(1e-4, theta[m])))), 4) for m in sorted_models}
+
+
 def get_telemetry_summary() -> dict:
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     run_rows = _query_all("SELECT * FROM inference_runs ORDER BY created_at DESC LIMIT 500")
+    outcome_rows = _query_all("SELECT * FROM inference_outcomes ORDER BY created_at DESC LIMIT 500")
     cd_rows = _query_all(
         "SELECT * FROM inference_cooldowns WHERE cooldown_until_ms > %s ORDER BY cooldown_until_ms ASC"
         if DB_ENGINE == "postgres"
@@ -2262,24 +2693,45 @@ def get_telemetry_summary() -> dict:
         })
     recent_runs = []
     for r in reversed(run_rows[:50]):
+        total_tokens = (
+            int(r.get("input_tokens") or 0) + int(r.get("output_tokens") or 0)
+            if (r.get("input_tokens") is not None or r.get("output_tokens") is not None)
+            else None
+        )
         recent_runs.append({
+            "runId": r["run_id"],
+            "traceId": r.get("trace_id") or "",
             "ts": str(r["created_at"]),
             "eventType": "attempt",
             "provider": r["provider"],
             "keySlot": r["key_slot"],
             "keyLabel": r.get("key_label") or r["key_slot"],
             "model": r["model"],
+            "taskCategory": r.get("task_category") or "general",
             "ok": bool(r["ok"]),
             "durationMs": int(r.get("duration_ms") or 0),
+            "ttftMs": r.get("ttft_ms"),
+            "inputTokens": r.get("input_tokens"),
+            "outputTokens": r.get("output_tokens"),
+            "reasoningTokens": r.get("reasoning_tokens"),
+            "cachedTokens": r.get("cached_tokens"),
+            "totalTokens": total_tokens,
+            "toolSteps": int(r.get("tool_steps") or 0),
+            "finishReason": r.get("finish_reason") or "",
+            "failureCategory": r.get("failure_category") or ("ok" if r.get("ok") else "error"),
+            "outcomeScore": r.get("outcome_score"),
             "exitCode": r.get("exit_code"),
             "error": r.get("error") or None,
         })
+    bt_scores = compute_bradley_terry_scores(run_rows, outcome_rows)
     return {
         "ok": True,
         "engine": DB_ENGINE,
         "activeCooldowns": active_cooldowns,
         "modelStats": _aggregate_stats(run_rows, by_key=False),
         "modelStatsByKey": _aggregate_stats(run_rows, by_key=True),
+        "contextualStats": _aggregate_stats(run_rows, by_key=True, by_category=True),
+        "bradleyTerryScores": bt_scores,
         "recentRuns": recent_runs,
     }
 
@@ -2495,6 +2947,9 @@ class WorkerHandler(BaseHTTPRequestHandler):
                 return
             if path == "/telemetry/run":
                 self._send_json(201, record_telemetry_run(body))
+                return
+            if path == "/telemetry/outcome":
+                self._send_json(201, record_telemetry_outcome(body))
                 return
             if path == "/telemetry/cooldown/clear":
                 self._send_json(200, clear_key_cooldowns(body))

@@ -9,7 +9,7 @@ const SQL_PRESETS = {
   triggers:
     "SELECT adr_id, trigger_kind, old_status, new_status, status, result_summary, created_at FROM adr_trigger_events WHERE result_summary <> '' ORDER BY created_at DESC",
   runs:
-    'SELECT provider, key_label, model, ok, duration_ms, error, created_at FROM inference_runs ORDER BY created_at DESC',
+    'SELECT provider, key_label, model, task_category, failure_category, ok, duration_ms, ttft_ms, output_tokens, outcome_score, created_at FROM inference_runs ORDER BY created_at DESC',
 };
 
 const SQL_PRESET_LABELS = {
@@ -89,6 +89,20 @@ const HUMAN_COLUMN_LABELS = {
   time: 'Timestamp',
   ok: 'Succeeded',
   exit_code: 'Exit Code',
+  trace_id: 'Trace',
+  task_category: 'Task',
+  ttft_ms: 'First Token',
+  input_tokens: 'Input Tokens',
+  output_tokens: 'Output Tokens',
+  reasoning_tokens: 'Reasoning Tokens',
+  cached_tokens: 'Cached Tokens',
+  tool_steps: 'Tool Steps',
+  finish_reason: 'Finish Reason',
+  failure_category: 'Outcome Class',
+  outcome_score: 'Quality Score',
+  reward_score: 'Quality Score',
+  reviewer_model: 'Reviewer',
+  delta_notes: 'Audit Notes',
 };
 
 const state = {
@@ -1573,7 +1587,13 @@ function renderSimpleTable(container, columns, rows, emptyMessage = 'No records 
         td.textContent = boolVal ? 'Yes' : 'No';
       } else if (typeof val === 'number') {
         td.className = 'num-col';
-        td.textContent = col === 'duration_ms' ? formatDurationMs(val) : formatCount(val);
+        if (col === 'duration_ms' || col === 'ttft_ms') {
+          td.textContent = formatDurationMs(val);
+        } else if (col === 'outcome_score' || col === 'reward_score') {
+          td.textContent = `${Math.round(val * 100)}%`;
+        } else {
+          td.textContent = formatCount(val);
+        }
       } else if (val && typeof val === 'object') {
         const readable = formatReadableJsonValue(val);
         td.className = 'wrap-cell';
@@ -1604,7 +1624,7 @@ function renderSimpleTable(container, columns, rows, emptyMessage = 'No records 
         } else if (col === 'transition') {
           td.className = 'status-cell mono-nums';
           td.textContent = str;
-        } else if (['trigger_kind', 'section_kind', 'adr_type', 'visibility'].includes(col)) {
+        } else if (['trigger_kind', 'section_kind', 'adr_type', 'visibility', 'task_category', 'failure_category', 'finish_reason'].includes(col)) {
           td.className = 'id-cell';
           td.textContent =
             col === 'section_kind'
@@ -1953,15 +1973,29 @@ function renderTelemetry() {
     const recent = (telemetry.recentRuns || [])
       .slice(-15)
       .reverse()
-      .map((r) => ({
-        time: r.ts,
-        provider: formatProviderName(r.provider),
-        key_label: r.keyLabel || r.keySlot,
-        model: r.model,
-        outcome: r.ok ? 'Succeeded' : 'Failed',
-        duration_ms: r.durationMs,
-        detail: r.error || 'Completed',
-      }));
+      .map((r) => {
+        const spanParts = [];
+        if (r.taskCategory && r.taskCategory !== 'general') {
+          spanParts.push(formatHumanSlug(r.taskCategory));
+        }
+        if (r.ttftMs != null) spanParts.push(`TTFT ${formatDurationMs(r.ttftMs)}`);
+        if (r.totalTokens != null) spanParts.push(`${formatCount(r.totalTokens)} tok`);
+        if (r.outcomeScore != null) spanParts.push(`Quality ${Math.round(r.outcomeScore * 100)}%`);
+        const detailText = r.error
+          ? r.error
+          : spanParts.length > 0
+            ? spanParts.join(' · ')
+            : 'Completed';
+        return {
+          time: r.ts,
+          provider: formatProviderName(r.provider),
+          key_label: r.keyLabel || r.keySlot,
+          model: r.model,
+          outcome: r.ok ? 'Succeeded' : formatHumanSlug(r.failureCategory || 'failed'),
+          duration_ms: r.durationMs,
+          detail: detailText,
+        };
+      });
     renderSimpleTable(
       coolContainer,
       ['time', 'provider', 'key_label', 'model', 'outcome', 'duration_ms', 'detail'],

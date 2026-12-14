@@ -359,21 +359,35 @@ function isCandidateCooling(cooldowns, provider, keySlot, modelId, now = Date.no
   return null;
 }
 
-function classifyFailure(errorText = '', exitCode = null) {
+function classifyFailure(errorText = '', exitCode = null, spanMetrics = {}) {
   const msg = String(errorText || '');
   if (/401|403|unauthorized|invalid.*api.?key|authentication/i.test(msg)) {
-    return { kind: 'auth', cooldownMs: 15 * 60_000, keyWide: true };
+    return { kind: 'auth', taxonomy: 'auth_error', cooldownMs: 15 * 60_000, keyWide: true };
   }
   if (/429|rate.?limit|too many requests|quota|limit exceeded/i.test(msg)) {
-    return { kind: 'rate_limit', cooldownMs: 5 * 60_000, keyWide: false };
+    return { kind: 'rate_limit', taxonomy: 'rate_limit', cooldownMs: 5 * 60_000, keyWide: false };
   }
   if (/404|410|model_not_found|not found|deprecated|unknown model/i.test(msg)) {
-    return { kind: 'model_missing', cooldownMs: 60 * 60_000, keyWide: false, deprecated: true };
+    return { kind: 'model_missing', taxonomy: 'transport_error', cooldownMs: 60 * 60_000, keyWide: false, deprecated: true };
+  }
+  if (/econn|etimedout|enotfound|socket|fetch failed|network|502|503|504/i.test(msg)) {
+    return { kind: 'transport', taxonomy: 'transport_error', cooldownMs: 90_000, keyWide: false };
   }
   if (/timeout after/i.test(msg)) {
-    return { kind: 'timeout', cooldownMs: 3 * 60_000, keyWide: false };
+    return { kind: 'timeout', taxonomy: 'transport_error', cooldownMs: 3 * 60_000, keyWide: false };
   }
-  return { kind: exitCode === 0 ? 'unknown' : 'error', cooldownMs: 90_000, keyWide: false };
+  if (spanMetrics.finishReason === 'length' || /truncat|max_tokens|json|schema/i.test(msg)) {
+    return { kind: 'truncation', taxonomy: 'truncation_or_schema', cooldownMs: 60_000, keyWide: false };
+  }
+  if ((spanMetrics.toolSteps || 0) >= 12 && !spanMetrics.hasTextOutput) {
+    return { kind: 'loop', taxonomy: 'stalled_loop', cooldownMs: 60_000, keyWide: false };
+  }
+  return {
+    kind: exitCode === 0 ? 'unknown' : 'error',
+    taxonomy: 'error',
+    cooldownMs: 90_000,
+    keyWide: false,
+  };
 }
 
 function recordTelemetryEvent(entry) {
@@ -418,11 +432,9 @@ function recordTelemetryEvent(entry) {
     writeCooldowns(cooldowns);
   }
 
-  dbosClient
+  return dbosClient
     .request('POST', '/telemetry/run', { ...stamped, cooldown: cooldownObj })
-    .catch(() => {
-      // Keep local fallback if worker is restarting
-    });
+    .catch(() => ({ ok: false }));
 }
 
 function readAllTelemetryRuns() {
@@ -493,18 +505,90 @@ function interleaveProviderCatalogs(listA, listB) {
   return out;
 }
 
-function rankModelsByTelemetry(models, stats) {
-  const statMap = new Map(stats.map((s) => [s.model, s]));
+function scoreAdaptiveCandidate({
+  model,
+  keySlot,
+  taskCategory = 'general',
+  contextualStats = [],
+  byKeyStats = [],
+  globalStats = [],
+  recentRuns = [],
+  bradleyTerryScores = {},
+  totalObserved = 1,
+}) {
+  const cat = String(taskCategory || 'general').toLowerCase();
+  const catStat = contextualStats.find(
+    (s) => s.taskCategory === cat && s.keySlot === keySlot && s.model === model
+  );
+  const keyStat = byKeyStats.find((s) => s.keySlot === keySlot && s.model === model);
+  const modStat = globalStats.find((s) => s.model === model);
+  const chosen = catStat || keyStat || modStat;
+
+  // Exponentially decayed quality signal from recent runs for this (category, model, keySlot)
+  const now = Date.now();
+  let decayWeight = 0;
+  let decayReward = 0;
+  for (const r of recentRuns) {
+    if (r.model !== model) continue;
+    if (keySlot && r.keySlot !== keySlot && catStat) continue;
+    if (catStat && String(r.taskCategory || 'general').toLowerCase() !== cat) continue;
+    const ageHrs = Math.max(0, (now - new Date(r.ts).getTime()) / 3_600_000);
+    const w = Math.exp(-ageHrs / 72);
+    const baseQuality =
+      r.outcomeScore != null && Number.isFinite(Number(r.outcomeScore))
+        ? Number(r.outcomeScore)
+        : r.ok
+          ? 1.0
+          : 0.0;
+    const latEff = 1 - Math.min(0.35, (Number(r.durationMs) || 0) / 240_000);
+    const runReward = baseQuality * 0.8 + (r.ok ? latEff * 0.2 : 0);
+    decayWeight += w;
+    decayReward += w * runReward;
+  }
+
+  const n = chosen?.runs || 0;
+  const prior =
+    decayWeight > 0
+      ? decayReward / decayWeight
+      : chosen
+        ? (chosen.avgOutcomeScore ?? chosen.successRate ?? 0.5) * 0.85 -
+          Math.min(0.25, (chosen.avgDurationMs || 0) / 240_000)
+        : 0.65;
+  const btRaw = bradleyTerryScores?.[model];
+  const btScore = btRaw != null && Number.isFinite(Number(btRaw)) ? Number(btRaw) : null;
+  const blendedPrior = btScore !== null ? prior * 0.75 + btScore * 0.25 : prior;
+  const ucbBonus = 0.25 * Math.sqrt(Math.log(Math.max(2, totalObserved + 1)) / (n + 1));
+  return blendedPrior + ucbBonus;
+}
+
+function rankModelsByTelemetry(models, stats, context = {}) {
+  const {
+    taskCategory = 'general',
+    contextualStats = [],
+    byKeyStats = [],
+    recentRuns = [],
+    bradleyTerryScores = {},
+  } = context;
+  const totalObserved = Math.max(
+    1,
+    stats.reduce((sum, s) => sum + (s.runs || 0), 0)
+  );
   return models
-    .map((model, idx) => {
-      const s = statMap.get(model);
-      if (!s || s.runs === 0) {
-        return { model, idx, score: 0.7 - idx * 0.001 };
-      }
-      const successScore = s.successRate ?? 0.5;
-      const latencyPenalty = Math.min(0.4, (s.avgDurationMs || 0) / 180_000);
-      return { model, idx, score: successScore - latencyPenalty };
-    })
+    .map((model, idx) => ({
+      model,
+      idx,
+      score: scoreAdaptiveCandidate({
+        model,
+        keySlot: '',
+        taskCategory,
+        contextualStats,
+        byKeyStats,
+        globalStats: stats,
+        recentRuns,
+        bradleyTerryScores,
+        totalObserved,
+      }),
+    }))
     .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
     .map((x) => x.model);
 }
@@ -525,6 +609,7 @@ function readTelemetrySummary() {
     activeCooldowns,
     modelStats: computeModelStats(allRuns),
     modelStatsByKey: [],
+    bradleyTerryScores: {},
     recentRuns,
   };
 }
@@ -1029,8 +1114,120 @@ function modelMatchesCapabilities(modelId, catalog, requirements) {
   return true;
 }
 
-function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, freeShortWhitelist, files, timeoutMs }) {
+function extractOpenTelemetryMetrics(events, startWallMs, traceId, parentSpanId, spanId, model, provider) {
+  let stepStartTs = null;
+  let firstOutputTs = null;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let reasoningTokens = 0;
+  let cachedTokens = 0;
+  let hasTokenCounts = false;
+  let toolSteps = 0;
+  let stepStarts = 0;
+  let finishReason = '';
+  let sessionId = '';
+  const spans = [];
+
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue;
+    if (ev.sessionID && !sessionId) sessionId = String(ev.sessionID);
+    const ts = Number(ev.timestamp || ev.part?.time?.start || 0);
+    if (ev.type === 'step_start') {
+      stepStarts += 1;
+      if (stepStartTs === null && ts > 0) stepStartTs = ts;
+    } else if (ev.type === 'text' || ev.type === 'tool_use' || ev.type === 'tool') {
+      if (firstOutputTs === null) {
+        firstOutputTs = ts > 0 ? ts : Number(ev.part?.time?.start || 0) || Date.now();
+      }
+      if (ev.type === 'tool_use' || ev.type === 'tool') {
+        toolSteps += 1;
+        spans.push({
+          spanId: String(ev.part?.id || `tool-${toolSteps}`),
+          parentSpanId: spanId,
+          traceId,
+          name: `gen_ai.tool.${ev.part?.tool || 'call'}`,
+          kind: 'tool',
+          timestamp: ts || Date.now(),
+        });
+      }
+    } else if (ev.type === 'step_finish') {
+      const part = ev.part || {};
+      if (part.reason) finishReason = String(part.reason);
+      const tok = part.tokens;
+      if (tok && typeof tok === 'object') {
+        hasTokenCounts = true;
+        inputTokens += Number(tok.input || 0);
+        outputTokens += Number(tok.output || 0);
+        reasoningTokens += Number(tok.reasoning || 0);
+        if (tok.cache && typeof tok.cache === 'object') {
+          cachedTokens += Number(tok.cache.read || 0) + Number(tok.cache.write || 0);
+        }
+      }
+      spans.push({
+        spanId: String(part.id || `step-${spans.length + 1}`),
+        parentSpanId: spanId,
+        traceId,
+        name: 'gen_ai.chat.step',
+        kind: 'model',
+        attributes: {
+          'gen_ai.system': provider,
+          'gen_ai.request.model': model,
+          'gen_ai.response.finish_reasons': part.reason ? [part.reason] : [],
+          ...(tok ? {
+            'gen_ai.usage.input_tokens': Number(tok.input || 0),
+            'gen_ai.usage.output_tokens': Number(tok.output || 0),
+          } : {}),
+        },
+        timestamp: ts || Date.now(),
+      });
+    }
+  }
+
+  if (toolSteps === 0 && stepStarts > 1) {
+    toolSteps = stepStarts - 1;
+  }
+
+  let ttftMs = null;
+  if (firstOutputTs !== null) {
+    const baseTs = stepStartTs || startWallMs;
+    if (baseTs > 0 && firstOutputTs >= baseTs) {
+      ttftMs = Math.round(firstOutputTs - baseTs);
+    }
+  }
+
+  return {
+    traceId,
+    parentSpanId,
+    spanId,
+    sessionId,
+    ttftMs,
+    inputTokens: hasTokenCounts ? inputTokens : null,
+    outputTokens: hasTokenCounts ? outputTokens : null,
+    reasoningTokens: hasTokenCounts ? reasoningTokens : null,
+    cachedTokens: hasTokenCounts ? cachedTokens : null,
+    toolSteps,
+    finishReason,
+    spans,
+  };
+}
+
+function runOpenCodeAttempt({
+  bin,
+  prompt,
+  model,
+  cwd,
+  opencodeKey,
+  nvidiaKey,
+  freeShortWhitelist,
+  files,
+  traceId = '',
+  parentSpanId = '',
+  provider = 'opencode',
+}) {
   return new Promise((resolve) => {
+    const startWallMs = Date.now();
+    const spanId = `spn-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const resolvedTraceId = traceId || `trc-${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
     const cfgPath = writeTempOpenCodeConfig(buildOpenCodeConfig({ nvidiaKey, freeShortWhitelist }));
     const args = ['run', '--format', 'json'];
     if (Array.isArray(files)) {
@@ -1057,18 +1254,6 @@ function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, f
     let stderr = '';
     let settled = false;
 
-    const timer =
-      Number(timeoutMs) > 0
-        ? setTimeout(() => {
-            if (!settled) {
-              settled = true;
-              child.kill('SIGKILL');
-              fs.rmSync(cfgPath, { force: true });
-              resolve({ ok: false, error: `Caller timeout after ${timeoutMs}ms`, exitCode: null, stdout, stderr });
-            }
-          }, Number(timeoutMs))
-        : null;
-
     child.stdout.on('data', (d) => {
       stdout += d.toString('utf8');
     });
@@ -1079,7 +1264,6 @@ function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, f
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
       fs.rmSync(cfgPath, { force: true });
 
       const events = [];
@@ -1100,6 +1284,18 @@ function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, f
         }
       }
 
+      const spanMetrics = extractOpenTelemetryMetrics(
+        events,
+        startWallMs,
+        resolvedTraceId,
+        parentSpanId,
+        spanId,
+        model,
+        provider
+      );
+      const joinedText = textParts.join('\n').trim();
+      spanMetrics.hasTextOutput = Boolean(joinedText);
+
       const errorEvent = events.find((e) => e.type === 'error');
       const errorMsg =
         errorEvent?.error?.message ||
@@ -1112,8 +1308,9 @@ function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, f
           ok: true,
           model,
           exitCode: code,
-          text: textParts.join('\n').trim(),
+          text: joinedText,
           events,
+          spanMetrics,
         });
       } else {
         resolve({
@@ -1122,6 +1319,7 @@ function runOpenCodeAttempt({ bin, prompt, model, cwd, opencodeKey, nvidiaKey, f
           exitCode: code,
           error: errorMsg || `Exit code ${code}`,
           events,
+          spanMetrics,
         });
       }
     });
@@ -1134,7 +1332,6 @@ async function dispatchOpenCodeRun(body) {
     throw new Error('prompt is required');
   }
   const cwd = typeof body.cwd === 'string' && body.cwd.startsWith(ROOT_DIR) ? body.cwd : ROOT_DIR;
-  const timeoutMs = Number(body.timeoutMs) > 0 ? Number(body.timeoutMs) : null;
   const attachedFiles = resolveAttachmentFiles(body.files);
 
   const requiredModalities = new Set(
@@ -1164,14 +1361,32 @@ async function dispatchOpenCodeRun(body) {
     id.startsWith('opencode/') ? id.slice('opencode/'.length) : id
   );
 
+  const taskCategory = String(body.taskCategory || body.taskKind || 'general')
+    .trim()
+    .toLowerCase()
+    .slice(0, 64) || 'general';
+  const traceId = String(body.traceId || `trc-${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`);
+  const parentSpanId = String(body.parentSpanId || `spn-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`);
+
   const telemetrySummary = await readTelemetrySummaryAsync();
   const telemetryStats = telemetrySummary.modelStats?.length
     ? telemetrySummary.modelStats
     : computeModelStats(readAllTelemetryRuns());
   const rankedModels = rankModelsByTelemetry(
     interleaveProviderCatalogs(catalog.freeOpenCodeModels, catalog.liveNvidiaChatModels),
-    telemetryStats
+    telemetryStats,
+    {
+      taskCategory,
+      contextualStats: telemetrySummary.contextualStats || [],
+      byKeyStats: telemetrySummary.modelStatsByKey || [],
+      recentRuns: telemetrySummary.recentRuns || [],
+      bradleyTerryScores: telemetrySummary.bradleyTerryScores || {},
+    }
   );
+
+  const hasExplicitModelOrder =
+    (Array.isArray(body.models) && body.models.length > 0) ||
+    (typeof body.model === 'string' && body.model.trim());
 
   let orderedModels;
   if (Array.isArray(body.models) && body.models.length > 0) {
@@ -1277,12 +1492,45 @@ async function dispatchOpenCodeRun(body) {
       activePairs.push(pair);
     }
   }
+  if (!hasExplicitModelOrder) {
+    const totalObserved = Math.max(
+      1,
+      telemetryStats.reduce((sum, s) => sum + (s.runs || 0), 0)
+    );
+    activePairs.sort((a, b) => {
+      const sa = scoreAdaptiveCandidate({
+        model: a.model,
+        keySlot: a.keyInfo.slot,
+        taskCategory,
+        contextualStats: telemetrySummary.contextualStats || [],
+        byKeyStats: telemetrySummary.modelStatsByKey || [],
+        globalStats: telemetryStats,
+        recentRuns: telemetrySummary.recentRuns || [],
+        bradleyTerryScores: telemetrySummary.bradleyTerryScores || {},
+        totalObserved,
+      });
+      const sb = scoreAdaptiveCandidate({
+        model: b.model,
+        keySlot: b.keyInfo.slot,
+        taskCategory,
+        contextualStats: telemetrySummary.contextualStats || [],
+        byKeyStats: telemetrySummary.modelStatsByKey || [],
+        globalStats: telemetryStats,
+        recentRuns: telemetrySummary.recentRuns || [],
+        bradleyTerryScores: telemetrySummary.bradleyTerryScores || {},
+        totalObserved,
+      });
+      return sb - sa;
+    });
+  }
   coolingPairs.sort((a, b) => a.cooldownUntil - b.cooldownUntil);
   const queue = activePairs.length > 0 ? [...activePairs, ...coolingPairs] : coolingPairs;
 
   const attempts = [];
+  const telemetryPersistPromises = [];
   for (const pair of queue) {
     const t0 = Date.now();
+    const runId = `run-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
     const result = await runOpenCodeAttempt({
       bin,
       prompt,
@@ -1292,11 +1540,20 @@ async function dispatchOpenCodeRun(body) {
       nvidiaKey: pair.provider === 'nvidia' ? pair.keyInfo.key : '',
       freeShortWhitelist,
       files: attachedFiles,
-      timeoutMs,
+      traceId,
+      parentSpanId,
+      provider: pair.provider,
     });
     const durationMs = Date.now() - t0;
+    const sm = result.spanMetrics || {};
+    const cls = result.ok ? null : classifyFailure(result.error, result.exitCode, sm);
 
     const attemptRecord = {
+      runId,
+      traceId,
+      parentSpanId,
+      spanId: sm.spanId || '',
+      taskCategory,
       eventType: 'attempt',
       provider: pair.provider,
       model: pair.model,
@@ -1305,13 +1562,66 @@ async function dispatchOpenCodeRun(body) {
       envName: pair.keyInfo.envName,
       ok: result.ok,
       durationMs,
+      ttftMs: sm.ttftMs ?? null,
+      inputTokens: sm.inputTokens ?? null,
+      outputTokens: sm.outputTokens ?? null,
+      reasoningTokens: sm.reasoningTokens ?? null,
+      cachedTokens: sm.cachedTokens ?? null,
+      toolSteps: sm.toolSteps || 0,
+      finishReason: sm.finishReason || '',
+      failureCategory: result.ok ? 'ok' : cls?.taxonomy || 'error',
+      spans: sm.spans || [],
       exitCode: result.exitCode ?? null,
       error: result.error || null,
     };
     attempts.push(attemptRecord);
-    recordTelemetryEvent(attemptRecord);
+    telemetryPersistPromises.push(recordTelemetryEvent(attemptRecord));
 
     if (result.ok) {
+      if (attempts.length > 1 || (body.outcome && typeof body.outcome === 'object')) {
+        Promise.allSettled(telemetryPersistPromises)
+          .then(async () => {
+            if (attempts.length > 1) {
+              for (const prior of attempts.slice(0, -1)) {
+                await dbosClient
+                  .request('POST', '/telemetry/outcome', {
+                    runId: prior.runId,
+                    traceId,
+                    source: 'failover-router',
+                    verdict: 'fail',
+                    rewardScore: 0.0,
+                    reviewerModel: pair.model,
+                    deltaNotes: prior.error || prior.failureCategory || 'failover attempt failed',
+                  })
+                  .catch(() => {});
+              }
+              await dbosClient
+                .request('POST', '/telemetry/outcome', {
+                  runId,
+                  traceId,
+                  source: 'failover-router',
+                  verdict: 'pass',
+                  rewardScore: 1.0,
+                  deltaNotes: `Succeeded after ${attempts.length - 1} failover attempt(s)`,
+                })
+                .catch(() => {});
+            }
+            if (body.outcome && typeof body.outcome === 'object') {
+              await dbosClient
+                .request('POST', '/telemetry/outcome', {
+                  runId,
+                  traceId,
+                  source: body.outcome.source || 'verifier',
+                  verdict: body.outcome.verdict || 'pass',
+                  ...(body.outcome.rewardScore != null ? { rewardScore: Number(body.outcome.rewardScore) } : {}),
+                  reviewerModel: body.outcome.reviewerModel || '',
+                  deltaNotes: body.outcome.deltaNotes || '',
+                })
+                .catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
       dbosClient.recordEventSafe({
         event_type: 'opencode-run',
         author_email: pair.keyInfo.slot,
@@ -1319,21 +1629,40 @@ async function dispatchOpenCodeRun(body) {
         summary: `Duration ${durationMs}ms across ${attempts.length} attempt(s). Prompt: ${prompt.slice(0, 140)}`,
         files_changed: attachedFiles.map((f) => (f.startsWith(ROOT_DIR) ? path.relative(ROOT_DIR, f) : f)),
         metadata: {
+          runId,
+          traceId,
+          taskCategory,
           provider: pair.provider,
           model: pair.model,
           keySlot: pair.keyInfo.slot,
           durationMs,
+          ttftMs: sm.ttftMs ?? null,
+          inputTokens: sm.inputTokens ?? null,
+          outputTokens: sm.outputTokens ?? null,
+          reasoningTokens: sm.reasoningTokens ?? null,
+          finishReason: sm.finishReason || '',
           modalities: capReqs.requiredModalities,
         },
       });
 
       return {
         ok: true,
+        runId,
+        traceId,
+        taskCategory,
         provider: pair.provider,
         model: pair.model,
         keySlot: pair.keyInfo.slot,
         envName: pair.keyInfo.envName,
         durationMs,
+        ttftMs: sm.ttftMs ?? null,
+        tokens: {
+          input: sm.inputTokens ?? null,
+          output: sm.outputTokens ?? null,
+          reasoning: sm.reasoningTokens ?? null,
+          cached: sm.cachedTokens ?? null,
+        },
+        finishReason: sm.finishReason || '',
         text: result.text,
         events: result.events,
         attempts,
@@ -1346,11 +1675,12 @@ async function dispatchOpenCodeRun(body) {
     author_email: 'orchestrator',
     title: 'Model dispatch failed across candidates',
     summary: `Exhausted ${attempts.length} candidates. Prompt: ${prompt.slice(0, 140)}`,
-    metadata: { attemptsCount: attempts.length, modalities: capReqs.requiredModalities },
+    metadata: { traceId, taskCategory, attemptsCount: attempts.length, modalities: capReqs.requiredModalities },
   });
 
   return {
     ok: false,
+    traceId,
     error: 'All configured OpenCode and NVIDIA model/key candidates failed',
     attempts,
   };
@@ -1808,6 +2138,12 @@ const server = http.createServer(async (req, res) => {
       }
       if (urlPath === '/internal/opencode/telemetry' && req.method === 'GET') {
         sendJson(res, 200, await readTelemetrySummaryAsync());
+        return;
+      }
+      if (urlPath === '/internal/opencode/telemetry/outcome' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const resData = await dbosClient.request('POST', '/telemetry/outcome', body);
+        sendJson(res, resData.ok ? 201 : 400, resData);
         return;
       }
       if (urlPath === '/internal/opencode/run' && req.method === 'POST') {
