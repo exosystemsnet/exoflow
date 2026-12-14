@@ -247,14 +247,21 @@ function collectEnvKeyPool(prefix) {
     if (!item.value || seen.has(item.value)) continue;
     seen.add(item.value);
     const provider = prefix.toLowerCase().replace(/_api_key$/, '');
+    const fingerprint = crypto.createHash('sha256').update(item.value).digest('hex').slice(0, 8);
+    const slotSuffix = crypto
+      .createHash('sha256')
+      .update(`${item.envName}:${item.value}`)
+      .digest('hex')
+      .slice(0, 8);
     pool.push({
-      slot: `${provider}_${seq}`,
+      slot: `${provider}_env_${slotSuffix}`,
+      legacySlot: `${provider}_${seq}`,
       slotLabel: item.envName,
       envName: item.envName,
       source: 'env',
       enabled: true,
       key: item.value,
-      fingerprint: crypto.createHash('sha256').update(item.value).digest('hex').slice(0, 8),
+      fingerprint,
       maskedPreview: maskApiKey(item.value),
     });
     seq += 1;
@@ -273,11 +280,15 @@ async function resolveCombinedKeyPool(provider, { enabledOnly = false } = {}) {
     storedRows = [];
   }
 
-  const overrideBySlot = new Map(storedRows.filter((s) => s.source === 'env').map((s) => [s.slot_id, s]));
+  const envStored = storedRows.filter((s) => s.source === 'env');
   const combined = envPool.map((item) => {
-    const ov = overrideBySlot.get(item.slot);
+    const ov =
+      envStored.find((s) => s.slot_id === item.slot) ||
+      envStored.find((s) => s.fingerprint && s.fingerprint === item.fingerprint) ||
+      envStored.find((s) => s.slot_id === item.legacySlot);
     return {
       ...item,
+      slotLabel: ov?.slot_label || item.slotLabel,
       enabled: ov ? Boolean(ov.enabled) : true,
     };
   });
@@ -294,6 +305,7 @@ async function resolveCombinedKeyPool(provider, { enabledOnly = false } = {}) {
     seenKeys.add(rawKey);
     combined.push({
       slot: row.slot_id,
+      legacySlot: '',
       slotLabel: row.slot_label || row.slot_id,
       envName: 'managed',
       source: 'managed',
@@ -305,6 +317,18 @@ async function resolveCombinedKeyPool(provider, { enabledOnly = false } = {}) {
   }
 
   return enabledOnly ? combined.filter((k) => k.enabled) : combined;
+}
+
+function computeKeyPoolSignature(openCodeKeys, nvidiaKeys) {
+  const digestList = [...(openCodeKeys || []), ...(nvidiaKeys || [])]
+    .map((k) => ({
+      slot: k.slot,
+      fp: k.fingerprint || '',
+      enabled: k.enabled !== false,
+      label: k.slotLabel || '',
+    }))
+    .sort((a, b) => a.slot.localeCompare(b.slot));
+  return crypto.createHash('sha256').update(JSON.stringify(digestList)).digest('hex');
 }
 
 function readCooldowns() {
@@ -750,6 +774,7 @@ async function probeOpenCodeCatalogForKey(bin, keyEntry, freeRegistry) {
     return {
       ok: true,
       slot: keyEntry.slot,
+      legacySlot: keyEntry.legacySlot || '',
       slotLabel: keyEntry.slotLabel || keyEntry.envName,
       envName: keyEntry.envName,
       source: keyEntry.source || 'env',
@@ -763,6 +788,7 @@ async function probeOpenCodeCatalogForKey(bin, keyEntry, freeRegistry) {
     return {
       ok: false,
       slot: keyEntry.slot,
+      legacySlot: keyEntry.legacySlot || '',
       slotLabel: keyEntry.slotLabel || keyEntry.envName,
       envName: keyEntry.envName,
       source: keyEntry.source || 'env',
@@ -791,6 +817,7 @@ async function probeNvidiaCatalogForKey(keyEntry) {
     return {
       ok: true,
       slot: keyEntry.slot,
+      legacySlot: keyEntry.legacySlot || '',
       slotLabel: keyEntry.slotLabel || keyEntry.envName,
       envName: keyEntry.envName,
       source: keyEntry.source || 'env',
@@ -805,6 +832,7 @@ async function probeNvidiaCatalogForKey(keyEntry) {
     return {
       ok: false,
       slot: keyEntry.slot,
+      legacySlot: keyEntry.legacySlot || '',
       slotLabel: keyEntry.slotLabel || keyEntry.envName,
       envName: keyEntry.envName,
       source: keyEntry.source || 'env',
@@ -821,14 +849,28 @@ async function probeNvidiaCatalogForKey(keyEntry) {
 
 async function listOpenCodeModels({ force = false } = {}) {
   const now = Date.now();
-  if (!force && catalogCache && now - catalogCache.fetchedAtMs < CATALOG_DAILY_TTL_MS) {
+  const allOpenCodeKeys = await resolveCombinedKeyPool('opencode', { enabledOnly: false });
+  const allNvidiaKeys = await resolveCombinedKeyPool('nvidia', { enabledOnly: false });
+  const currentPoolSignature = computeKeyPoolSignature(allOpenCodeKeys, allNvidiaKeys);
+
+  if (
+    !force &&
+    catalogCache &&
+    now - catalogCache.fetchedAtMs < CATALOG_DAILY_TTL_MS &&
+    catalogCache.payload?.poolSignature === currentPoolSignature
+  ) {
     return catalogCache.payload;
   }
-  if (!force && fs.existsSync(CATALOG_CACHE_PATH) && !catalogCache) {
+  if (!force && fs.existsSync(CATALOG_CACHE_PATH)) {
     try {
       const diskPayload = JSON.parse(fs.readFileSync(CATALOG_CACHE_PATH, 'utf8'));
       const refreshedAtMs = Date.parse(diskPayload?.refreshedAt || '');
-      if (diskPayload?.ok && Number.isFinite(refreshedAtMs) && now - refreshedAtMs < CATALOG_DAILY_TTL_MS) {
+      if (
+        diskPayload?.ok &&
+        diskPayload?.poolSignature === currentPoolSignature &&
+        Number.isFinite(refreshedAtMs) &&
+        now - refreshedAtMs < CATALOG_DAILY_TTL_MS
+      ) {
         catalogCache = { fetchedAtMs: refreshedAtMs, payload: diskPayload };
         return diskPayload;
       }
@@ -842,8 +884,6 @@ async function listOpenCodeModels({ force = false } = {}) {
 
   catalogRefreshPromise = (async () => {
     const bin = await ensureOpenCodeInstalled();
-    const allOpenCodeKeys = await resolveCombinedKeyPool('opencode', { enabledOnly: false });
-    const allNvidiaKeys = await resolveCombinedKeyPool('nvidia', { enabledOnly: false });
     const { opencodeFree, nvidiaMeta } = await fetchModelsDevRegistry();
 
     const probeOpenCodeItem = async (k) => {
@@ -851,6 +891,7 @@ async function listOpenCodeModels({ force = false } = {}) {
         return {
           ok: true,
           slot: k.slot,
+          legacySlot: k.legacySlot || '',
           slotLabel: k.slotLabel || k.envName,
           envName: k.envName,
           source: k.source || 'env',
@@ -869,6 +910,7 @@ async function listOpenCodeModels({ force = false } = {}) {
         return {
           ok: true,
           slot: k.slot,
+          legacySlot: k.legacySlot || '',
           slotLabel: k.slotLabel || k.envName,
           envName: k.envName,
           source: k.source || 'env',
@@ -883,24 +925,22 @@ async function listOpenCodeModels({ force = false } = {}) {
       return probeNvidiaCatalogForKey(k);
     };
 
-    const opencodeProbes = await Promise.all(
-      (allOpenCodeKeys.length
-        ? allOpenCodeKeys
-        : [{ slot: 'opencode_anon', slotLabel: 'anonymous', envName: 'NONE', source: 'env', enabled: true, key: '', fingerprint: 'none', maskedPreview: 'none' }]
-      ).map(probeOpenCodeItem)
-    );
+    const opencodeProbes = await Promise.all(allOpenCodeKeys.map(probeOpenCodeItem));
     const nvidiaProbes = await Promise.all(allNvidiaKeys.map(probeNvidiaItem));
 
-    const unionOpenCode = sortByPreference(
-      Array.from(
-        new Set(
-          opencodeProbes.flatMap((p) => p.freeModels).length
-            ? opencodeProbes.flatMap((p) => p.freeModels)
-            : Object.keys(opencodeFree)
+    const hasEnabledOpencode = allOpenCodeKeys.some((k) => k.enabled !== false);
+    const unionOpenCode = hasEnabledOpencode
+      ? sortByPreference(
+          Array.from(
+            new Set(
+              opencodeProbes.flatMap((p) => p.freeModels).length
+                ? opencodeProbes.flatMap((p) => p.freeModels)
+                : Object.keys(opencodeFree)
+            )
+          ),
+          PREFERRED_OPENCODE_ORDER
         )
-      ),
-      PREFERRED_OPENCODE_ORDER
-    );
+      : [];
     const unionNvidia = sortByPreference(
       Array.from(new Set(nvidiaProbes.flatMap((p) => p.chatModels))),
       PREFERRED_NVIDIA_ORDER
@@ -929,6 +969,7 @@ async function listOpenCodeModels({ force = false } = {}) {
       ok: true,
       version: OPENCODE_VERSION,
       refreshedAt: new Date().toISOString(),
+      poolSignature: currentPoolSignature,
       opencodeKeyCount: allOpenCodeKeys.filter((k) => k.enabled !== false).length,
       nvidiaKeyCount: allNvidiaKeys.filter((k) => k.enabled !== false).length,
       opencodeKeySlots: opencodeProbes,
@@ -1110,6 +1151,14 @@ async function dispatchOpenCodeRun(body) {
   const bin = await ensureOpenCodeInstalled();
   const opencodeKeys = await resolveCombinedKeyPool('opencode', { enabledOnly: true });
   const nvidiaKeys = await resolveCombinedKeyPool('nvidia', { enabledOnly: true });
+  if (opencodeKeys.length === 0 && nvidiaKeys.length === 0) {
+    return {
+      ok: false,
+      error: 'No enabled API key configured. Enable or add a credential in Model Telemetry.',
+      attempts: [],
+    };
+  }
+
   const catalog = await listOpenCodeModels({ force: Boolean(body.refreshCatalog) });
   const freeShortWhitelist = catalog.freeOpenCodeModels.map((id) =>
     id.startsWith('opencode/') ? id.slice('opencode/'.length) : id
@@ -1156,11 +1205,21 @@ async function dispatchOpenCodeRun(body) {
     };
   }
 
+  const requestedKeySlot = typeof body.keySlot === 'string' && body.keySlot.trim() ? body.keySlot.trim() : '';
   const candidatePairs = [];
   for (const model of orderedModels) {
     const isNvidia = model.startsWith('nvidia/');
     if (isNvidia) {
       for (const k of nvidiaKeys) {
+        if (
+          requestedKeySlot &&
+          k.slot !== requestedKeySlot &&
+          k.legacySlot !== requestedKeySlot &&
+          k.envName !== requestedKeySlot &&
+          k.slotLabel !== requestedKeySlot
+        ) {
+          continue;
+        }
         const slotInfo = catalog.nvidiaKeySlots.find((s) => s.slot === k.slot);
         if (slotInfo && slotInfo.ok && slotInfo.chatModels.length > 0 && !slotInfo.chatModels.includes(model)) {
           continue;
@@ -1168,10 +1227,16 @@ async function dispatchOpenCodeRun(body) {
         candidatePairs.push({ provider: 'nvidia', model, keyInfo: k });
       }
     } else {
-      const pool = opencodeKeys.length
-        ? opencodeKeys
-        : [{ slot: 'opencode_anon', slotLabel: 'anonymous', envName: 'NONE', key: '', fingerprint: 'none' }];
-      for (const k of pool) {
+      for (const k of opencodeKeys) {
+        if (
+          requestedKeySlot &&
+          k.slot !== requestedKeySlot &&
+          k.legacySlot !== requestedKeySlot &&
+          k.envName !== requestedKeySlot &&
+          k.slotLabel !== requestedKeySlot
+        ) {
+          continue;
+        }
         const slotInfo = catalog.opencodeKeySlots.find((s) => s.slot === k.slot);
         if (slotInfo && slotInfo.ok && slotInfo.freeModels.length > 0 && !slotInfo.freeModels.includes(model)) {
           continue;
@@ -1179,6 +1244,16 @@ async function dispatchOpenCodeRun(body) {
         candidatePairs.push({ provider: 'opencode', model, keyInfo: k });
       }
     }
+  }
+
+  if (candidatePairs.length === 0) {
+    return {
+      ok: false,
+      error: requestedKeySlot
+        ? `No enabled credential matching '${requestedKeySlot}' supports the requested model(s).`
+        : 'No enabled API key configured for the requested provider or model.',
+      attempts: [],
+    };
   }
 
   const cooldowns = readCooldowns();
@@ -1191,7 +1266,11 @@ async function dispatchOpenCodeRun(body) {
   const activePairs = [];
   const coolingPairs = [];
   for (const pair of candidatePairs) {
-    const c = isCandidateCooling(cooldowns, pair.provider, pair.keyInfo.slot, pair.model, now);
+    const c =
+      isCandidateCooling(cooldowns, pair.provider, pair.keyInfo.slot, pair.model, now) ||
+      (pair.keyInfo.legacySlot
+        ? isCandidateCooling(cooldowns, pair.provider, pair.keyInfo.legacySlot, pair.model, now)
+        : null);
     if (c) {
       coolingPairs.push({ ...pair, cooldownUntil: Number(c.cooldownUntil) || now });
     } else {
@@ -1597,8 +1676,9 @@ async function handleWorkbenchApi(req, res, parsedUrl) {
     if (body.action === 'clear_cooldown') {
       const cooldowns = readCooldowns();
       let cleared = 0;
+      const legacySlot = typeof body.legacySlot === 'string' ? body.legacySlot : '';
       for (const k of Object.keys(cooldowns)) {
-        if (cooldowns[k]?.keySlot === slotId) {
+        if (cooldowns[k]?.keySlot === slotId || (legacySlot && cooldowns[k]?.keySlot === legacySlot)) {
           delete cooldowns[k];
           cleared += 1;
         }
@@ -1608,14 +1688,36 @@ async function handleWorkbenchApi(req, res, parsedUrl) {
       sendJson(res, 200, { ok: true, slot_id: slotId, cleared: Math.max(cleared, dbClear.cleared || 0) });
       return;
     }
-    const resData = await dbosClient.request('POST', '/keys/state', {
+
+    const statePayload = {
       slot_id: slotId,
-      enabled: Boolean(body.enabled),
       provider: body.provider,
-      slot_label: body.slot_label,
       fingerprint: body.fingerprint,
       masked_preview: body.masked_preview,
-    });
+    };
+    if (body.enabled !== undefined) {
+      statePayload.enabled = Boolean(body.enabled);
+    }
+    if (body.slot_label !== undefined) {
+      const trimmedLabel = String(body.slot_label || '').trim();
+      if (!trimmedLabel || trimmedLabel.length > 64) {
+        sendJson(res, 400, { ok: false, error: 'Key label (1–64 characters) is required.' });
+        return;
+      }
+      statePayload.slot_label = trimmedLabel;
+    }
+    if (typeof body.api_key === 'string' && body.api_key.trim()) {
+      const rawSecret = body.api_key.trim();
+      if (rawSecret.length < 8) {
+        sendJson(res, 400, { ok: false, error: 'Valid API key is required.' });
+        return;
+      }
+      statePayload.encrypted_key = sealApiKey(rawSecret);
+      statePayload.fingerprint = crypto.createHash('sha256').update(rawSecret).digest('hex').slice(0, 8);
+      statePayload.masked_preview = maskApiKey(rawSecret);
+    }
+
+    const resData = await dbosClient.request('POST', '/keys/state', statePayload);
     if (resData.ok) {
       catalogCache = null;
       await listOpenCodeModels({ force: true }).catch(() => {});
@@ -1712,6 +1814,11 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req);
         const result = await dispatchOpenCodeRun(body);
         sendJson(res, result.ok ? 200 : 502, result);
+        return;
+      }
+      if (urlPath === '/internal/session/context' && req.method === 'GET') {
+        const resData = await dbosClient.request('GET', '/session/context');
+        sendJson(res, resData.ok ? 200 : 500, resData);
         return;
       }
       if (urlPath === '/internal/session/events' && req.method === 'GET') {

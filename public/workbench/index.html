@@ -86,7 +86,7 @@
 
     <div id="app-shell" class="app-shell hidden">
       <header class="topbar">
-        <a href="/" class="brand-wordmark">ExoFlow</a>
+        <a href="/" id="brand-home-link" class="brand-wordmark">ExoFlow</a>
 
         <nav class="primary-tabs" aria-label="Primary Workspace Views">
           <button type="button" class="nav-tab is-active" data-tab="adrs">
@@ -265,17 +265,17 @@
                     <div class="field-group">
                       <label for="ev-type" class="field-label">Event Type</label>
                       <select id="ev-type" class="select-input">
-                        <option value="discussion">discussion</option>
-                        <option value="decision">decision</option>
-                        <option value="work">work</option>
-                        <option value="chat-turn">chat-turn</option>
+                        <option value="discussion">Discussion</option>
+                        <option value="decision">Decision</option>
+                        <option value="work">Work</option>
+                        <option value="chat-turn">Chat Turn</option>
                       </select>
                     </div>
                     <div class="field-group">
                       <label for="ev-visibility" class="field-label">Visibility</label>
                       <select id="ev-visibility" class="select-input">
-                        <option value="shared">shared</option>
-                        <option value="personal">personal</option>
+                        <option value="shared">Shared</option>
+                        <option value="personal">Personal</option>
                       </select>
                     </div>
                   </div>
@@ -324,13 +324,13 @@
                   </select>
                   <select id="timeline-type-filter" class="select-input" aria-label="Event Type filter">
                     <option value="all">All Types</option>
-                    <option value="decision">decision</option>
-                    <option value="discussion">discussion</option>
-                    <option value="doc-edit">doc-edit</option>
-                    <option value="workflow-trigger">workflow-trigger</option>
-                    <option value="opencode-run">opencode-run</option>
-                    <option value="git-push">git-push</option>
-                    <option value="work">work</option>
+                    <option value="decision">Decision</option>
+                    <option value="discussion">Discussion</option>
+                    <option value="doc-edit">Doc Edit</option>
+                    <option value="workflow-trigger">Workflow Trigger</option>
+                    <option value="opencode-run">Model Run</option>
+                    <option value="git-push">Git Push</option>
+                    <option value="work">Work</option>
                   </select>
                   <select id="timeline-sort-filter" class="select-input" aria-label="Sort order">
                     <option value="newest">Sort: Newest</option>

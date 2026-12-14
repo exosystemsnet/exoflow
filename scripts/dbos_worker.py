@@ -29,6 +29,7 @@ ROOT_DIR = pathlib.Path(os.environ.get("EXOFLOW_ROOT_DIR", os.getcwd())).resolve
 DOCS_DIR = (ROOT_DIR / "docs").resolve()
 ADR_DIR = (DOCS_DIR / "adr").resolve()
 SESSION_MD_PATH = (DOCS_DIR / "session.md").resolve()
+GLOSSARY_MD_PATH = (DOCS_DIR / "glossary.md").resolve()
 
 WORKER_HOST = os.environ.get("EXOFLOW_DBOS_HOST", "127.0.0.1")
 WORKER_PORT = int(os.environ.get("EXOFLOW_DBOS_PORT", "3177"))
@@ -795,6 +796,8 @@ def _discover_doc_files() -> list[pathlib.Path]:
             if p.name.lower() == "readme.md":
                 continue
             files.append(p)
+    if GLOSSARY_MD_PATH.exists():
+        files.append(GLOSSARY_MD_PATH)
     if SESSION_MD_PATH.exists():
         files.append(SESSION_MD_PATH)
     return files
@@ -802,6 +805,14 @@ def _discover_doc_files() -> list[pathlib.Path]:
 
 def sync_docs_from_disk(force: bool = False) -> dict:
     files = _discover_doc_files()
+    discovered_paths = [p.relative_to(ROOT_DIR).as_posix() for p in files]
+    if discovered_paths:
+        if DB_ENGINE == "postgres":
+            _execute("DELETE FROM adr_documents WHERE NOT (file_path = ANY(%s))", (discovered_paths,))
+        else:
+            placeholders = ",".join("?" for _ in discovered_paths)
+            _execute(f"DELETE FROM adr_documents WHERE file_path NOT IN ({placeholders})", tuple(discovered_paths))
+
     existing_map = {}
     if not force:
         for r in _query_all("SELECT file_path, raw_sha256 FROM adr_documents"):
@@ -1326,6 +1337,10 @@ def get_adr_detail(adr_id: str) -> dict:
         else "SELECT * FROM adr_trigger_events WHERE adr_id = ? ORDER BY created_at DESC LIMIT 30",
         (adr_id,),
     )
+    heading_by_clause = {
+        c["clause_id"]: (c.get("heading_text") or c.get("section_kind") or c["clause_id"])
+        for c in clauses
+    }
     return {
         "ok": True,
         "document": {
@@ -1346,6 +1361,7 @@ def get_adr_detail(adr_id: str) -> dict:
             {
                 "event_id": t["event_id"],
                 "clause_id": t["clause_id"],
+                "clause_heading": heading_by_clause.get(t["clause_id"], t["clause_id"]),
                 "old_status": t["old_status"],
                 "new_status": t["new_status"],
                 "trigger_kind": t["trigger_kind"],
@@ -1812,7 +1828,7 @@ def export_session_markdown() -> dict:
         "",
         "<!-- DBOS_TIMELINE_SNAPSHOT_START -->",
         "## DBOS Session Timeline Snapshot",
-        f"* **Updated:** `{utc_now_iso()}` | **Engine:** `{DB_ENGINE}` (`{NEON_INFO.get('database')}`)",
+        f"* **Updated:** `{utc_now_iso()}`",
         "",
         "### Open Questions",
     ]
@@ -1956,11 +1972,18 @@ def set_provider_key_enabled(payload: dict) -> dict:
     slot_id = str(payload.get("slot_id") or "").strip()
     if not slot_id:
         raise ValueError("slot_id is required")
-    enabled = bool(payload.get("enabled", True))
+
+    has_enabled = "enabled" in payload and payload.get("enabled") is not None
+    enabled = bool(payload.get("enabled")) if has_enabled else True
+    new_label = str(payload.get("slot_label") or "").strip() if "slot_label" in payload else ""
+    new_encrypted = str(payload.get("encrypted_key") or "").strip()
+    new_fp = str(payload.get("fingerprint") or "").strip()
+    new_preview = str(payload.get("masked_preview") or "").strip()
+
     row = _query_one(
-        "SELECT slot_id FROM provider_key_slots WHERE slot_id = %s"
+        "SELECT * FROM provider_key_slots WHERE slot_id = %s"
         if DB_ENGINE == "postgres"
-        else "SELECT slot_id FROM provider_key_slots WHERE slot_id = ?",
+        else "SELECT * FROM provider_key_slots WHERE slot_id = ?",
         (slot_id,),
     )
     if not row:
@@ -1970,24 +1993,58 @@ def set_provider_key_enabled(payload: dict) -> dict:
         return upsert_provider_key_slot({
             "slot_id": slot_id,
             "provider": provider,
-            "slot_label": str(payload.get("slot_label") or slot_id),
+            "slot_label": new_label or slot_id,
             "source": "env",
-            "fingerprint": str(payload.get("fingerprint") or ""),
-            "masked_preview": str(payload.get("masked_preview") or ""),
+            "fingerprint": new_fp,
+            "masked_preview": new_preview,
             "enabled": enabled,
         })
 
+    if new_encrypted and row.get("source") != "managed":
+        raise ValueError("Secret values cannot be modified for environment-managed credentials")
+
+    final_enabled = bool(payload.get("enabled")) if has_enabled else bool(row.get("enabled"))
+    final_label = new_label or str(row.get("slot_label") or slot_id)
+    final_encrypted = new_encrypted or str(row.get("encrypted_key") or "")
+    final_fp = new_fp or str(row.get("fingerprint") or "")
+    final_preview = new_preview or str(row.get("masked_preview") or "")
+
     if DB_ENGINE == "postgres":
         _execute(
-            "UPDATE provider_key_slots SET enabled = %s, updated_at = NOW() WHERE slot_id = %s",
-            (enabled, slot_id),
+            """
+            UPDATE provider_key_slots
+            SET enabled = %s,
+                slot_label = %s,
+                encrypted_key = %s,
+                fingerprint = %s,
+                masked_preview = %s,
+                updated_at = NOW()
+            WHERE slot_id = %s
+            """,
+            (final_enabled, final_label, final_encrypted, final_fp, final_preview, slot_id),
         )
     else:
         _execute(
-            "UPDATE provider_key_slots SET enabled = ?, updated_at = ? WHERE slot_id = ?",
-            (1 if enabled else 0, utc_now_iso(), slot_id),
+            """
+            UPDATE provider_key_slots
+            SET enabled = ?,
+                slot_label = ?,
+                encrypted_key = ?,
+                fingerprint = ?,
+                masked_preview = ?,
+                updated_at = ?
+            WHERE slot_id = ?
+            """,
+            (1 if final_enabled else 0, final_label, final_encrypted, final_fp, final_preview, utc_now_iso(), slot_id),
         )
-    return {"ok": True, "slot_id": slot_id, "enabled": enabled}
+    return {
+        "ok": True,
+        "slot_id": slot_id,
+        "enabled": final_enabled,
+        "slot_label": final_label,
+        "fingerprint": final_fp,
+        "masked_preview": final_preview,
+    }
 
 
 def delete_provider_key_slot(payload: dict) -> dict:

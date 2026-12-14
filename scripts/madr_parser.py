@@ -97,6 +97,8 @@ def _derive_adr_identity(rel_path: str) -> Tuple[str, str, Optional[str]]:
     clean = rel_path.replace("\\", "/").strip("/")
     if clean == "docs/session.md":
         return "session", "session", None
+    if clean == "docs/glossary.md":
+        return "glossary", "glossary", None
 
     parts = clean.split("/")
     filename = parts[-1]
@@ -105,6 +107,11 @@ def _derive_adr_identity(rel_path: str) -> Tuple[str, str, Optional[str]]:
     if m_child:
         parent_id, child_num, _ = m_child.groups()
         return f"{parent_id}-{child_num}", stem, parent_id
+
+    m_companion = re.match(r"^docs/adr/(\d{3})-[^/]+/(spec|plan)\.md$", clean)
+    if m_companion:
+        parent_id, doc_kind = m_companion.groups()
+        return f"{parent_id}-{doc_kind}", doc_kind, parent_id
 
     m_top = re.match(r"^docs/adr/(\d{3})-(.+)\.md$", clean)
     if m_top:
@@ -168,8 +175,22 @@ def _infer_section_kind(heading_text: str) -> str:
 def parse_markdown_document(rel_path: str, raw_md: str) -> Dict:
     adr_id, slug, parent_adr_id = _derive_adr_identity(rel_path)
     meta, body_after_fm = _parse_yaml_frontmatter(raw_md or "")
-    doc_status = str(meta.get("status") or ("active" if adr_id == "session" else "proposed")).lower()
-    adr_type = str(meta.get("type") or ("session-log" if adr_id == "session" else "architecture"))
+    doc_status = str(
+        meta.get("status")
+        or ("active" if adr_id in ("session", "glossary") or slug in ("spec", "plan") else "proposed")
+    ).lower()
+    adr_type = str(
+        meta.get("type")
+        or (
+            "glossary"
+            if adr_id == "glossary"
+            else "session-log"
+            if adr_id == "session"
+            else slug
+            if slug in ("spec", "plan")
+            else "architecture"
+        )
+    )
     tags = meta.get("tags") if isinstance(meta.get("tags"), list) else []
 
     title, content_body = _split_top_h1(body_after_fm, slug)
@@ -214,8 +235,8 @@ def parse_markdown_document(rel_path: str, raw_md: str) -> Dict:
     seen_ids: Dict[str, int] = {}
 
     default_clause_status = "accepted" if doc_status == "accepted" else "proposed"
-    if adr_id == "session":
-        default_clause_status = "accepted"
+    if adr_id in ("session", "glossary") or slug in ("spec", "plan"):
+        default_clause_status = "accepted" if doc_status in ("accepted", "active") else "proposed"
 
     for idx, blk in enumerate(raw_blocks):
         marker_id, marker_status, clean_body = _strip_clause_marker(blk["raw_body"])

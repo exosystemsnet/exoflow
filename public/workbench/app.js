@@ -12,6 +12,14 @@ const SQL_PRESETS = {
     'SELECT provider, key_label, model, ok, duration_ms, error, created_at FROM inference_runs ORDER BY created_at DESC',
 };
 
+const SQL_PRESET_LABELS = {
+  events: 'Decisions & Discussions',
+  adrs: 'ADR Status Overview',
+  pending: 'Pending & Edited Clauses',
+  triggers: 'Trigger Executions',
+  runs: 'Model Run Latency',
+};
+
 const HUMAN_COLUMN_LABELS = {
   event_id: 'Event ID',
   event_type: 'Event Type',
@@ -21,6 +29,7 @@ const HUMAN_COLUMN_LABELS = {
   updated_at: 'Updated',
   adr_type: 'Category',
   clause_id: 'Clause',
+  clause_heading: 'Clause',
   section_kind: 'Section',
   heading_text: 'Heading',
   heading: 'Heading',
@@ -86,6 +95,7 @@ const state = {
   token: sessionStorage.getItem(TOKEN_STORAGE_KEY) || '',
   authStatus: null,
   activeTab: 'adrs',
+  userSelectedTab: false,
   prefs: {
     activeTab: 'adrs',
     selectedAdrId: '011',
@@ -120,7 +130,10 @@ const state = {
   expandedEventIds: new Set(), // Non-persisted; all timeline rows default collapsed
   sqlLastResult: null,
   sqlCatFilters: {},
+  activeSqlPresetKey: 'events',
+  activeSqlPresetLabel: SQL_PRESET_LABELS.events,
   telemetry: null,
+  editingKeySlot: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -157,16 +170,21 @@ async function apiFetch(url, options = {}) {
   return data;
 }
 
+function savePrefsNow() {
+  clearTimeout(savePrefsDebounced._timer);
+  if (!state.token) return;
+  apiFetch('/api/workbench/prefs', {
+    method: 'PATCH',
+    body: { prefs: state.prefs },
+  }).catch(() => {
+    // Ignore background preference sync failures
+  });
+}
+
 function savePrefsDebounced() {
   clearTimeout(savePrefsDebounced._timer);
   savePrefsDebounced._timer = setTimeout(() => {
-    if (!state.token) return;
-    apiFetch('/api/workbench/prefs', {
-      method: 'PATCH',
-      body: { prefs: state.prefs },
-    }).catch(() => {
-      // Ignore background preference sync failures
-    });
+    savePrefsNow();
   }, 350);
 }
 
@@ -215,6 +233,46 @@ const SECTION_KIND_LABELS = {
   section: 'Section',
 };
 
+const CATEGORY_LABELS = {
+  architecture: 'Architecture',
+  governance: 'Governance',
+  spec: 'Specification',
+  plan: 'Implementation Plan',
+  glossary: 'Canonical Glossary',
+  'session-log': 'Session Log',
+};
+
+const TRIGGER_KIND_LABELS = {
+  clause_approved: 'Clause Approved',
+  clause_edited: 'Clause Edited',
+  clause_created: 'Clause Created',
+  doc_approved: 'Document Approved',
+  awaiting_approval: 'Awaiting Approval',
+  dispatched: 'Dispatched',
+  recorded: 'Recorded',
+};
+
+const EVENT_TYPE_LABELS = {
+  decision: 'Decision',
+  discussion: 'Discussion',
+  'doc-edit': 'Doc Edit',
+  'workflow-trigger': 'Workflow Trigger',
+  'opencode-run': 'Model Run',
+  'git-push': 'Git Push',
+  work: 'Work',
+  'chat-turn': 'Chat Turn',
+};
+
+function formatHumanSlug(raw, map = {}) {
+  const s = String(raw || '').trim();
+  if (!s) return '—';
+  const low = s.toLowerCase();
+  if (map[low]) return map[low];
+  return s
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (m) => m.toUpperCase());
+}
+
 function formatSectionKindLabel(kind) {
   const k = String(kind || '').trim().toLowerCase();
   if (!k) return 'Section';
@@ -256,7 +314,18 @@ function statusClass(status) {
   ) {
     return 'status-accepted';
   }
-  if (s === 'amended' || s === 'promoted' || s === 'doc-edit' || s === 'workflow-trigger' || s === 'git-push' || s === 'opencode-run') {
+  if (
+    s === 'amended' ||
+    s === 'promoted' ||
+    s === 'doc-edit' ||
+    s === 'doc edit' ||
+    s === 'workflow-trigger' ||
+    s === 'workflow trigger' ||
+    s === 'git-push' ||
+    s === 'git push' ||
+    s === 'opencode-run' ||
+    s === 'model run'
+  ) {
     return 'status-amended';
   }
   if (s === 'rejected' || s === 'error' || s === 'failed' || s === 'no') {
@@ -615,20 +684,25 @@ function bindSidebarResizer() {
 }
 
 /* ==================== TAB SWITCHING ==================== */
-function setActiveTab(tabName) {
-  state.activeTab = tabName;
-  state.prefs.activeTab = tabName;
-  savePrefsDebounced();
+function setActiveTab(tabName, { manual = false } = {}) {
+  const validTab = ['adrs', 'timeline', 'telemetry'].includes(tabName) ? tabName : 'adrs';
+  if (manual) {
+    state.userSelectedTab = true;
+  }
+  state.activeTab = validTab;
+  state.prefs.activeTab = validTab;
+  if (manual) savePrefsNow();
+  else savePrefsDebounced();
 
   document.querySelectorAll('.nav-tab').forEach((btn) => {
-    btn.classList.toggle('is-active', btn.dataset.tab === tabName);
+    btn.classList.toggle('is-active', btn.dataset.tab === validTab);
   });
-  $('view-adrs').classList.toggle('hidden', tabName !== 'adrs');
-  $('view-timeline').classList.toggle('hidden', tabName !== 'timeline');
-  $('view-telemetry').classList.toggle('hidden', tabName !== 'telemetry');
+  $('view-adrs').classList.toggle('hidden', validTab !== 'adrs');
+  $('view-timeline').classList.toggle('hidden', validTab !== 'timeline');
+  $('view-telemetry').classList.toggle('hidden', validTab !== 'telemetry');
 
-  if (tabName === 'timeline') loadTimelineEvents();
-  if (tabName === 'telemetry') loadTelemetry();
+  if (validTab === 'timeline') loadTimelineEvents();
+  if (validTab === 'telemetry') loadTelemetry();
 }
 
 /* ==================== ADRS & DOCS WORKBENCH ==================== */
@@ -660,7 +734,17 @@ function buildAdrTreeItem(doc, isChild, childCount = 0) {
   const title = document.createElement('span');
   title.className = 'doc-tree-title';
   const cleanTitle = stripMarkdownPlain(doc.title.replace(/^\d{3}(?:-\d{3})?\.\s*/, ''));
-  title.textContent = doc.adr_id === 'session' ? 'docs/session.md' : `${doc.adr_id} — ${cleanTitle}`;
+  if (doc.adr_id === 'session') {
+    title.textContent = 'docs/session.md';
+  } else if (doc.adr_id === 'glossary') {
+    title.textContent = 'docs/glossary.md';
+  } else if (doc.slug === 'spec' || doc.slug === 'plan') {
+    const kindTitle = doc.slug === 'spec' ? 'Spec' : 'Plan';
+    const stripped = cleanTitle.replace(/^\d{3}\s+(?:Functional\s+)?(?:Spec|Implementation\s+Plan|Plan):\s*/i, '');
+    title.textContent = `${kindTitle} — ${stripped}`;
+  } else {
+    title.textContent = `${doc.adr_id} — ${cleanTitle}`;
+  }
 
   const sub = document.createElement('span');
   sub.className = 'doc-tree-sub';
@@ -819,7 +903,7 @@ function renderCurrentAdr() {
   $('doc-detail-container').classList.remove('hidden');
 
   const { document: doc, clauses = [], triggers = [] } = detail;
-  $('doc-kicker').textContent = `${doc.file_path} · type: ${doc.adr_type}`;
+  $('doc-kicker').textContent = `${doc.file_path} · ${formatHumanSlug(doc.adr_type, CATEGORY_LABELS)}`;
   const docTitleEl = $('doc-title');
   docTitleEl.replaceChildren();
   appendInlineFormatted(docTitleEl, doc.title);
@@ -884,6 +968,7 @@ function renderCurrentAdr() {
     });
 
     const left = document.createElement('div');
+    left.className = 'clause-top-left';
     const heading = document.createElement('h3');
     heading.className = 'clause-heading';
     appendInlineFormatted(heading, cl.heading_text || cl.section_kind);
@@ -1029,15 +1114,20 @@ function renderCurrentAdr() {
     emptyTrig.textContent = 'No clause trigger transitions recorded for this document yet.';
     trigContainer.replaceChildren(emptyTrig);
   } else {
+    const clauseHeadingMap = new Map(
+      clauses.map((c) => [c.clause_id, stripMarkdownPlain(c.heading_text || formatSectionKindLabel(c.section_kind))])
+    );
     renderSimpleTable(
       trigContainer,
-      ['clause_id', 'trigger_kind', 'transition', 'status', 'result_summary', 'created_at'],
+      ['clause_heading', 'trigger_kind', 'transition', 'status', 'result_summary', 'created_at'],
       triggers.map((t) => ({
-        clause_id: t.clause_id,
-        trigger_kind: t.trigger_kind,
-        transition: `${t.old_status || 'new'} -> ${t.new_status}`,
-        status: t.status,
-        result_summary: t.result_summary || t.dbos_workflow_id || '',
+        clause_heading: stripMarkdownPlain(
+          t.clause_heading || clauseHeadingMap.get(t.clause_id) || formatHumanSlug(t.clause_id)
+        ),
+        trigger_kind: formatHumanSlug(t.trigger_kind, TRIGGER_KIND_LABELS),
+        transition: `${formatHumanSlug(t.old_status || 'new')} -> ${formatHumanSlug(t.new_status)}`,
+        status: formatHumanSlug(t.status, TRIGGER_KIND_LABELS),
+        result_summary: t.result_summary || '',
         created_at: t.created_at,
       }))
     );
@@ -1120,7 +1210,7 @@ function renderTimelineEvents() {
 
     const tSpan = document.createElement('span');
     tSpan.className = `timeline-type-tag ${statusClass(ev.event_type)}`;
-    tSpan.textContent = ev.event_type;
+    tSpan.textContent = formatHumanSlug(ev.event_type, EVENT_TYPE_LABELS);
 
     const title = document.createElement('h3');
     title.className = 'timeline-card-title';
@@ -1264,6 +1354,13 @@ function renderTimelineEvents() {
             qActs.appendChild(resBtn);
           }
           if (q.status !== 'promoted') {
+            const carryBtn = document.createElement('button');
+            carryBtn.type = 'button';
+            carryBtn.className = 'btn btn-ghost btn-compact';
+            carryBtn.textContent = 'Carry Forward';
+            carryBtn.addEventListener('click', () => handleTriageQuestion(ev.event_id, q.id, 'carry_forward'));
+            qActs.appendChild(carryBtn);
+
             const proBtn = document.createElement('button');
             proBtn.type = 'button';
             proBtn.className = 'btn btn-primary btn-compact';
@@ -1325,7 +1422,8 @@ async function runSqlQuery() {
     });
     state.sqlLastResult = res;
     state.sqlCatFilters = {};
-    $('sql-status-label').textContent = `${res.rowCount} row(s) on ${res.engine}`;
+    const presetPrefix = state.activeSqlPresetLabel || 'Custom SQL Query';
+    $('sql-status-label').textContent = `${presetPrefix} · ${res.rowCount} row(s)`;
     renderSqlDynamicFilters();
     renderSqlTable();
   } catch (err) {
@@ -1370,7 +1468,21 @@ function renderSqlDynamicFilters() {
       sel.setAttribute('aria-label', `Filter ${label}`);
       sel.appendChild(new Option(`${label}: All`, ''));
       for (const v of vals.sort()) {
-        sel.appendChild(new Option(v.slice(0, 36), v));
+        const displayVal =
+          col === 'adr_type'
+            ? formatHumanSlug(v, CATEGORY_LABELS)
+            : col === 'section_kind'
+              ? formatSectionKindLabel(v)
+              : col === 'trigger_kind'
+                ? formatHumanSlug(v, TRIGGER_KIND_LABELS)
+                : col === 'event_type'
+                  ? formatHumanSlug(v, EVENT_TYPE_LABELS)
+                  : col === 'provider'
+                    ? formatProviderName(v)
+                    : ['status', 'old_status', 'new_status', 'visibility'].includes(col)
+                      ? formatHumanSlug(v, TRIGGER_KIND_LABELS)
+                      : v;
+        sel.appendChild(new Option(displayVal.slice(0, 36), v));
       }
       sel.value = state.sqlCatFilters[col] || '';
       sel.addEventListener('change', () => {
@@ -1488,12 +1600,23 @@ function renderSimpleTable(container, columns, rows, emptyMessage = 'No records 
           td.title = str;
         } else if (['status', 'old_status', 'new_status', 'state', 'outcome', 'event_type'].includes(col)) {
           td.className = `status-cell status-label ${statusClass(str)}`;
+          td.textContent = col === 'event_type' ? formatHumanSlug(str, EVENT_TYPE_LABELS) : formatHumanSlug(str, TRIGGER_KIND_LABELS);
+        } else if (col === 'transition') {
+          td.className = 'status-cell mono-nums';
           td.textContent = str;
+        } else if (['trigger_kind', 'section_kind', 'adr_type', 'visibility'].includes(col)) {
+          td.className = 'id-cell';
+          td.textContent =
+            col === 'section_kind'
+              ? formatSectionKindLabel(str)
+              : col === 'adr_type'
+                ? formatHumanSlug(str, CATEGORY_LABELS)
+                : formatHumanSlug(str, TRIGGER_KIND_LABELS);
         } else {
           const cleaned = cleanEventTitle(str);
-          if (['title', 'summary', 'result_summary', 'heading_text', 'heading', 'detail', 'error', 'lastError'].includes(col)) {
+          if (['title', 'summary', 'result_summary', 'heading_text', 'heading', 'clause_heading', 'detail', 'error', 'lastError'].includes(col)) {
             td.className = 'wrap-cell';
-          } else if (['adr_id', 'clause_id', 'author_email', 'trigger_kind', 'section_kind', 'provider', 'key_preview'].includes(col)) {
+          } else if (['adr_id', 'clause_id', 'author_email', 'provider', 'key_preview'].includes(col)) {
             td.className = 'id-cell';
           }
           td.textContent = cleaned.length > 160 ? `${cleaned.slice(0, 157)}…` : cleaned;
@@ -1515,10 +1638,68 @@ async function loadTelemetry() {
   renderTelemetry();
 }
 
-function buildKeyActionButtons(k, activeCooldowns) {
+function buildKeyActionButtons(k, activeCooldowns, inlineInputs) {
   const wrap = document.createElement('div');
   wrap.className = 'table-row-actions';
   const displayLabel = k.slotLabel || k.envName || k.slot;
+  const isEditing = state.editingKeySlot === k.slot;
+
+  if (isEditing && inlineInputs) {
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'btn btn-primary btn-compact';
+    saveBtn.textContent = 'Save';
+    saveBtn.addEventListener('click', async () => {
+      const nextLabel = inlineInputs.labelInput.value.trim();
+      const nextSecret = inlineInputs.secretInput ? inlineInputs.secretInput.value.trim() : '';
+      if (!nextLabel) {
+        showToast('Key label is required.', true);
+        return;
+      }
+      try {
+        saveBtn.disabled = true;
+        await apiFetch(`/api/workbench/keys/${encodeURIComponent(k.slot)}`, {
+          method: 'PATCH',
+          body: {
+            provider: k.provider,
+            slot_label: nextLabel,
+            fingerprint: k.fingerprint || '',
+            masked_preview: k.maskedPreview || '',
+            ...(nextSecret ? { api_key: nextSecret } : {}),
+          },
+        });
+        state.editingKeySlot = null;
+        showToast(`Updated API key "${nextLabel}".`);
+        await loadTelemetry();
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+    wrap.appendChild(saveBtn);
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn btn-ghost btn-compact';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.addEventListener('click', () => {
+      state.editingKeySlot = null;
+      renderTelemetry();
+    });
+    wrap.appendChild(cancelBtn);
+    return wrap;
+  }
+
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.className = 'btn btn-ghost btn-compact';
+  editBtn.textContent = 'Edit';
+  editBtn.addEventListener('click', () => {
+    state.editingKeySlot = k.slot;
+    renderTelemetry();
+  });
+  wrap.appendChild(editBtn);
 
   const isEnabled = k.enabled !== false;
   const toggleBtn = document.createElement('button');
@@ -1548,7 +1729,7 @@ function buildKeyActionButtons(k, activeCooldowns) {
   });
   wrap.appendChild(toggleBtn);
 
-  const hasCooldown = activeCooldowns.some((c) => c.keySlot === k.slot);
+  const hasCooldown = activeCooldowns.some((c) => c.keySlot === k.slot || (k.legacySlot && c.keySlot === k.legacySlot));
   if (hasCooldown) {
     const clearBtn = document.createElement('button');
     clearBtn.type = 'button';
@@ -1559,7 +1740,7 @@ function buildKeyActionButtons(k, activeCooldowns) {
         clearBtn.disabled = true;
         await apiFetch(`/api/workbench/keys/${encodeURIComponent(k.slot)}`, {
           method: 'PATCH',
-          body: { action: 'clear_cooldown' },
+          body: { action: 'clear_cooldown', legacySlot: k.legacySlot || '' },
         });
         showToast(`Cleared cooldowns for "${displayLabel}".`);
         await loadTelemetry();
@@ -1629,15 +1810,45 @@ function renderTelemetry() {
     const healthText =
       k.enabled === false ? 'Paused' : k.ok ? 'Ready' : `Error: ${k.error || 'Unavailable'}`;
 
+    const isEditing = state.editingKeySlot === k.slot;
+    let labelCell = k.label;
+    let inlineInputs = null;
+
+    if (isEditing) {
+      const editBox = document.createElement('div');
+      editBox.className = 'key-inline-edit';
+      const labelInput = document.createElement('input');
+      labelInput.type = 'text';
+      labelInput.className = 'text-input compact-input';
+      labelInput.value = k.label;
+      labelInput.placeholder = 'Account label';
+      labelInput.setAttribute('aria-label', 'Edit account label');
+      editBox.appendChild(labelInput);
+
+      let secretInput = null;
+      if (k.source === 'managed') {
+        secretInput = document.createElement('input');
+        secretInput.type = 'password';
+        secretInput.className = 'text-input compact-input';
+        secretInput.placeholder = 'New API key (optional)';
+        secretInput.autocomplete = 'off';
+        secretInput.setAttribute('aria-label', 'Rotate API key secret');
+        editBox.appendChild(secretInput);
+      }
+
+      labelCell = editBox;
+      inlineInputs = { labelInput, secretInput };
+    }
+
     return {
       provider: formatProviderName(k.provider),
-      label: k.label,
+      label: labelCell,
       source: k.source === 'managed' ? 'Managed' : 'Environment',
       key_preview: k.maskedPreview || k.fingerprint || '—',
       state: stateSpan,
       health: healthText,
       models: k.modelCount,
-      actions: buildKeyActionButtons(k, activeCooldowns),
+      actions: buildKeyActionButtons(k, activeCooldowns, inlineInputs),
     };
   });
 
@@ -1666,13 +1877,11 @@ function renderTelemetry() {
   const selectedKeyObj = selectedKey === 'all' ? null : allKeys.find((k) => k.slot === selectedKey) || null;
   const modelRows = [];
 
-  const appendModelRow = (providerKey, modelId, meta, keyLabelText, statsObj) => {
+  const appendModelRow = (modelId, meta, statsObj) => {
     const inputs = meta?.modalities?.input || ['text'];
     const runs = statsObj?.runs ?? 0;
     modelRows.push({
       model: modelId,
-      provider: formatProviderName(providerKey),
-      key_label: keyLabelText,
       modalities: inputs.join(', '),
       context: meta?.contextLimit ? formatCount(meta.contextLimit) : '—',
       runs,
@@ -1682,51 +1891,43 @@ function renderTelemetry() {
   };
 
   if (selectedKeyObj) {
+    const resolveKeyStats = (id) =>
+      byKeyStatsMap.get(`${selectedKeyObj.slot}:${id}`) ||
+      (selectedKeyObj.legacySlot ? byKeyStatsMap.get(`${selectedKeyObj.legacySlot}:${id}`) : null);
+
     if (selectedKeyObj.provider === 'opencode') {
       const list =
         selectedKeyObj.modelsForThisKey.length > 0
           ? selectedKeyObj.modelsForThisKey
-          : catalog.freeOpenCodeModels || [];
+          : selectedKeyObj.enabled === false
+            ? []
+            : catalog.freeOpenCodeModels || [];
       for (const id of list) {
-        appendModelRow(
-          'opencode',
-          id,
-          catalog.freeOpenCodeMetadata?.[id],
-          selectedKeyObj.label,
-          byKeyStatsMap.get(`${selectedKeyObj.slot}:${id}`)
-        );
+        appendModelRow(id, catalog.freeOpenCodeMetadata?.[id], resolveKeyStats(id));
       }
     } else {
       const list =
         selectedKeyObj.modelsForThisKey.length > 0
           ? selectedKeyObj.modelsForThisKey
-          : catalog.liveNvidiaChatModels || [];
+          : selectedKeyObj.enabled === false
+            ? []
+            : catalog.liveNvidiaChatModels || [];
       for (const id of list) {
-        appendModelRow(
-          'nvidia',
-          id,
-          catalog.nvidiaModelMetadata?.[id],
-          selectedKeyObj.label,
-          byKeyStatsMap.get(`${selectedKeyObj.slot}:${id}`)
-        );
+        appendModelRow(id, catalog.nvidiaModelMetadata?.[id], resolveKeyStats(id));
       }
     }
   } else {
-    const ocLabels =
-      allKeys.filter((k) => k.provider === 'opencode').map((k) => k.label).join(', ') || 'No key configured';
     for (const id of catalog.freeOpenCodeModels || []) {
-      appendModelRow('opencode', id, catalog.freeOpenCodeMetadata?.[id], ocLabels, globalStatsMap.get(id));
+      appendModelRow(id, catalog.freeOpenCodeMetadata?.[id], globalStatsMap.get(id));
     }
-    const nvLabels =
-      allKeys.filter((k) => k.provider === 'nvidia').map((k) => k.label).join(', ') || 'No key configured';
     for (const id of catalog.liveNvidiaChatModels || []) {
-      appendModelRow('nvidia', id, catalog.nvidiaModelMetadata?.[id], nvLabels, globalStatsMap.get(id));
+      appendModelRow(id, catalog.nvidiaModelMetadata?.[id], globalStatsMap.get(id));
     }
   }
 
   renderSimpleTable(
     $('telemetry-catalog-container'),
-    ['model', 'provider', 'key_label', 'modalities', 'context', 'runs', 'success_rate', 'avg_latency_ms'],
+    ['model', 'modalities', 'context', 'runs', 'success_rate', 'avg_latency_ms'],
     modelRows,
     'No models available for the selected API key.'
   );
@@ -1837,12 +2038,21 @@ async function hydrateWorkspace() {
   $('timeline-sort-filter').value = tf.sort || 'newest';
 
   await loadAdrList();
-  setActiveTab(state.prefs.activeTab || 'adrs');
+  if (!state.userSelectedTab) {
+    setActiveTab(state.prefs.activeTab || 'adrs');
+  }
+}
+
+function syncSqlPresetButtons() {
+  document.querySelectorAll('[data-sql-preset]').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.sqlPreset === state.activeSqlPresetKey);
+  });
 }
 
 function bindEvents() {
   bindUniformInfoPanels();
   bindSidebarResizer();
+  syncSqlPresetButtons();
 
   $('auth-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -1879,8 +2089,16 @@ function bindEvents() {
     }
   });
 
+  const homeLink = $('brand-home-link');
+  if (homeLink) {
+    homeLink.addEventListener('click', (e) => {
+      e.preventDefault();
+      setActiveTab('adrs', { manual: true });
+    });
+  }
+
   document.querySelectorAll('.nav-tab').forEach((btn) => {
-    btn.addEventListener('click', () => setActiveTab(btn.dataset.tab));
+    btn.addEventListener('click', () => setActiveTab(btn.dataset.tab, { manual: true }));
   });
 
   $('adr-search-input').addEventListener('input', (e) => {
@@ -1994,9 +2212,21 @@ function bindEvents() {
   // SQL Workbench controls
   document.querySelectorAll('[data-sql-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      $('sql-editor').value = SQL_PRESETS[btn.dataset.sqlPreset] || SQL_PRESETS.events;
+      const presetKey = btn.dataset.sqlPreset || 'events';
+      state.activeSqlPresetKey = presetKey;
+      state.activeSqlPresetLabel = btn.textContent.trim() || SQL_PRESET_LABELS[presetKey] || 'SQL Preset';
+      syncSqlPresetButtons();
+      $('sql-editor').value = SQL_PRESETS[presetKey] || SQL_PRESETS.events;
       runSqlQuery();
     });
+  });
+
+  $('sql-editor').addEventListener('input', () => {
+    if (state.activeSqlPresetKey) {
+      state.activeSqlPresetKey = '';
+      state.activeSqlPresetLabel = 'Custom SQL Query';
+      syncSqlPresetButtons();
+    }
   });
 
   $('btn-run-sql').addEventListener('click', runSqlQuery);

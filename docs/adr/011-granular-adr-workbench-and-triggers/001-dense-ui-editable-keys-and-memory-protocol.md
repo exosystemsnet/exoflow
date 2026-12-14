@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-14
 decision-makers:
   - exonomyapp / exosystemsnet
@@ -46,12 +46,12 @@ Chosen option: **Option 2 (Enforce Single-Line Dense UI, Key-First Live Editable
 ### Architectural Design
 
 1. **Human-Oriented Space-Efficient UI & Clean Labels**:
-   * **Single-Line Collapsed Rows**: Collapsed ADR clause cards display title, inline metadata (`status`, section, version), and right-aligned action buttons on one horizontal row, utilizing available horizontal width rather than stacking metadata underneath.
-   * **Non-Wrapping Compact Cells**: Short status, transition, and timestamp cells stay single-line (`no wrap`) and render human-readable headings and action labels free of raw slugs or mechanical identifiers.
+   * **Single-Line Collapsed Rows**: Collapsed ADR clause cards display title, inline metadata (status, section, version), and right-aligned action buttons on one horizontal row, utilizing available horizontal width rather than stacking metadata underneath.
+   * **Non-Wrapping Compact Cells**: Short status, transition, and timestamp cells stay on a single line and render human-readable headings and action labels free of raw slugs or mechanical identifiers.
    * **Zero Internal Engine Branding**: Query results, Markdown exports, kickers, and badges never expose internal database engines or storage brands.
 2. **Query Workbench Active Presets & Model Catalog Refinement**:
-   * **Active Preset Selection**: Selecting a diagnostic query preset visibly retains active button styling until query text changes manually and displays `<Active Preset Name> · <N> row(s)` beside results.
-   * **Key-First Model Catalog**: Remove redundant vendor columns so each row focuses clearly on Model, **Service Credential Account**, capabilities, and empirical telemetry.
+   * **Active Preset Selection**: Selecting a diagnostic query preset visibly retains active button styling until query text changes manually and displays the active preset name alongside returned row counts.
+   * **Key-First Model Catalog**: Remove redundant vendor and duplicated key-label columns so each row focuses clearly on Model, capabilities, context limits, and empirical telemetry filtered by the selected **Service Credential Account**.
 3. **Key-First Service Pool, Cache Integrity & Editable Credentials**:
    * **Distinct Keyed Service Identity**: Distinct credentials backed by the same upstream vendor share protocol adapter behavior while registering first as separate **Service Credential Accounts** with independent quotas, cooldowns, telemetry, and labels; upstream provider acts strictly as a secondary attribute.
    * **Mandatory Keyed Execution**: Inference calls MUST never execute anonymously without an enabled key; missing-key states fail explicitly with a configuration error.
@@ -67,9 +67,13 @@ Chosen option: **Option 2 (Enforce Single-Line Dense UI, Key-First Live Editable
 * Good, because dense single-line rows minimize vertical scrolling, key-first tracking isolates rate limits and telemetry accurately across accounts sharing a vendor, and stale caches can no longer hide valid credentials.
 * Bad, because prohibiting anonymous unkeyed execution causes explicit errors whenever no valid key is enabled, and shifting key identity from positional index to stable fingerprints requires seamless migration of legacy overrides.
 
+### Approval Notes
+
+* **Approved (2026-12-14):** Owner approved dense single-line UI layout, active query preset retention, key-first live catalog invalidation and inline credential editing without anonymous fallback, turn-start context recovery, and multi-account redundant verification.
+
 ### Confirmation
 
-* Verified after approval via headless UI verification confirming single-line collapsed clauses, non-wrapping transitions, zero engine branding or redundant vendor columns, active preset styling, full live key-pool visibility with working inline editing and strict keyed failure behavior, active context recovery endpoints, and an independent peer review run distinct from the implementing model.
+* Verified after approval via end-to-end verification confirming single-line collapsed clauses, non-wrapping transitions, zero engine branding or redundant vendor columns, active preset styling, full live key-pool visibility with working inline editing and strict keyed failure behavior, active context recovery endpoints, and multi-account peer audits distinct from the implementing model.
 
 ## Pros and Cons of the Options
 

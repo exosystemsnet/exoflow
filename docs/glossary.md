@@ -23,6 +23,8 @@ This glossary bridges ExoFlow's timeless, outcome-focused ADRs (`docs/adr/`) wit
 | **Production Compute Host** | Primary Linux VM hosting production ExoFlow alongside permanent co-tenant `exonovel` (`127.0.0.1:3001`), built via immutable CI artifacts. | Tencent Cloud Lighthouse (`43.157.89.31`, `2 GB` RAM, `systemd` cgroup caps + `zram`, `exoflow-server.service`, `exoflow-dbos.service`, `exoflow-iroh-relay.service`, `/opt/exoflow/`, `/var/lib/exoflow/`). |
 | **Authoritative DNS & Cloud Control** | Domain DNS registrar/API and cloud firewall automation providers. | Hostinger DNS (`ns1.dns-parking.com`, `ns2.dns-parking.com`, `HOSTINGER_API_TOKEN`) + Tencent Cloud `oc-worker` (`TENCENTCLOUD_SECRET_ID`, `TENCENTCLOUD_SECRET_KEY`). |
 | **Collaboration Notification Channels** | Delivery transports linking workflow events to operators across UI, email, and Git hosting. | PostgreSQL `NOTIFY` (`PgListener`) → SSE in-app alerts, Brevo transactional/digest email (`BREVO_API_KEY`), and GitHub Issue/PR notifications. |
+| **Telemetry & Span Store** | Structured persistence layer recording per-dispatch spans, token breakdowns, cooldowns, and downstream quality attributions. | DBOS tables (`inference_runs`, `inference_cooldowns`, plus planned OpenTelemetry GenAI span tables) paired with `/tmp/exoflow-telemetry/` JSONL/cache in preview. |
+| **Adaptive Contextual Scoring** | Closed-loop model/account ranking algorithms combining contextual multi-armed bandits (UCB / Thompson Sampling) and rolling pairwise **Bradley-Terry** preference weights. | Current empirical ranking (`rankModelsByTelemetry` in `server.js`) slated under Proposed `ADR-013` for contextual bandit + verifier reward scoring. |
 
 ## 2. Repository & Runtime Topology Map
 
@@ -33,4 +35,4 @@ This glossary bridges ExoFlow's timeless, outcome-focused ADRs (`docs/adr/`) wit
   * `docs/glossary.md` — This canonical bridge between ADRs and live concrete implementation.
   * `docs/session.md` — Synced human-readable milestone narrative backed by Durable Workflow Engine session history.
   * `docs/adr/NNN-slug.md` — Standalone ADRs (no child subADRs yet).
-  * `docs/adr/NNN-slug/` — Parent ADR folder opened when an ADR births child subADRs (`NNN-subslug.md`), containing the parent ADR's companion `functional-spec.md` and `implementation-plan.md` documents.
+  * `docs/adr/NNN-slug/` — Parent ADR folder opened when an ADR births child subADRs (`NNN-subslug.md`), containing the parent ADR's companion `spec.md` and `plan.md` documents.
